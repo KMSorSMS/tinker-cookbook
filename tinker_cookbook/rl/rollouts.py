@@ -562,6 +562,11 @@ async def _do_group_rollout_and_filter_constant_reward_impl(
         logger.warning(f"Rollout error ({type(e).__name__}), skipping group: {e}")
         return None
 
+    # A group rollout may itself return None (a recipe dropping a starved group);
+    # spell that contract out instead of relying on the flag below staying False.
+    if trajectory_group is None:
+        return None
+
     # Remove if all trajectories have the same reward
     if do_remove_constant_reward_groups and all_same(trajectory_group.get_total_rewards()):
         return None

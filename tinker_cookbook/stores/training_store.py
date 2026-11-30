@@ -271,6 +271,7 @@ class TrainingRunStore:
         record.update(metrics)
         self._append_jsonl(record, "metrics.jsonl")
 
+
     def write_timing_spans(self, step: int, spans: list[dict[str, Any]]) -> None:
         """Append one timing record to timing_spans.jsonl.
 

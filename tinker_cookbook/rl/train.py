@@ -326,9 +326,16 @@ async def train_step(
             loss_fn="importance_sampling",
         )
     """
-    batches = split_list(data_D, min(num_substeps, len(data_D)))
-    if not batches:
+    if not data_D:
+        # Every rollout in this step produced zero sampled tokens, e.g. the whole
+        # batch hit an infrastructure failure. There is nothing to learn from, so
+        # skip the update instead of crashing in split_list(0).
+        logger.warning(
+            "train_step: no datums to train on; skipping this optimizer update "
+            "(the step is counted, the policy is unchanged)"
+        )
         return []
+    batches = split_list(data_D, min(num_substeps, len(data_D)))
 
     adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
     training_logprobs_D: list[torch.Tensor] = []
@@ -437,6 +444,8 @@ class Config:
     dataset_builder: RLDatasetBuilder
     # Model name (base weights) to train.
     model_name: str
+    # Optional local tokenizer directory for decoding training trajectories.
+    tokenizer_path: str | None = None
     # Slug identifying the recipe driving this run (e.g. "recipe_math_rl").
     # Attached as user_metadata on the ServiceClient so all downstream
     # training/sampling calls inherit it.
@@ -543,6 +552,11 @@ class Config:
 
     # Maximum number of training iterations. If None, train on the full dataset.
     max_steps: int | None = None
+
+    # Re-sample a batch in which every rollout group was skipped — an
+    # infrastructure outage, not a policy failure — instead of spending a training
+    # step on nothing and dropping its tasks from the run. 0 disables the retry.
+    batch_retries: int = 3
 
     def effective_termination(self) -> TerminationRewardPolicy | None:
         """The termination policy this run trains with.
@@ -838,6 +852,11 @@ async def do_sync_training_with_stream_minibatch(
                     for group in full_batch_wrapped_trajectory_groups
                 ],
                 store=ml_logger.store,
+            )
+            dataset.on_batch_complete(
+                i_batch,
+                [group.env_group_builder for group in full_batch_wrapped_trajectory_groups],
+                [group.trajectory_group for group in full_batch_wrapped_trajectory_groups],
             )
 
         # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
@@ -1765,22 +1784,41 @@ async def do_sync_training(
                 ):
                     # Note: do_remove_constant_reward_groups=False here because we remove
                     # constant reward groups after all rollouts are collected (below)
-                    results_P = await gather_with_progress(
-                        (
-                            do_group_rollout_and_filter_constant_reward(
-                                sampling_client,
-                                builder,
-                                max_tokens=config.max_tokens,
-                                temperature=config.temperature,
-                                do_remove_constant_reward_groups=False,
-                                enable_logging=i < config.num_groups_to_log,
-                                strategy=strategy,
-                                termination=config.effective_termination(),
-                            )
-                            for i, builder in enumerate(env_group_builders_P)
-                        ),
-                        desc=f"Sampling batch {i_batch}",
-                    )
+                    for i_attempt in range(config.batch_retries + 1):
+                        results_P = await gather_with_progress(
+                            (
+                                do_group_rollout_and_filter_constant_reward(
+                                    sampling_client,
+                                    builder,
+                                    max_tokens=config.max_tokens,
+                                    temperature=config.temperature,
+                                    do_remove_constant_reward_groups=False,
+                                    enable_logging=i < config.num_groups_to_log,
+                                    strategy=strategy,
+                                    termination=config.effective_termination(),
+                                )
+                                for i, builder in enumerate(env_group_builders_P)
+                            ),
+                            desc=f"Sampling batch {i_batch}",
+                        )
+                        # Not one group survived: that is the infrastructure, not the
+                        # policy. Re-sample the same tasks (fresh episodes) instead of
+                        # burning the step and dropping them from the run.
+                        if any(result is not None for result in results_P):
+                            break
+                        if i_attempt == config.batch_retries:
+                            break
+                        delay = min(5.0 * 2**i_attempt, 120.0)
+                        logger.warning(
+                            "Batch %d attempt %d/%d: all %d rollout groups were skipped "
+                            "(infrastructure failure); re-sampling the same batch in %.0fs",
+                            i_batch,
+                            i_attempt + 1,
+                            config.batch_retries + 1,
+                            len(env_group_builders_P),
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
 
             # Ingest error info from results
             if error_counter is not None:
@@ -1817,6 +1855,7 @@ async def do_sync_training(
                     ],
                     store=ml_logger.store,
                 )
+                dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
 
                 if config.remove_constant_reward_groups:
                     trajectory_groups_P = remove_constant_reward_groups(trajectory_groups_P)
@@ -1968,13 +2007,16 @@ async def main(
         )
 
     # Get tokenizer.
-    tokenizer = get_tokenizer(config.model_name)
+    tokenizer = get_tokenizer(config.tokenizer_path or config.model_name)
 
     # Create dataset from thunk
     dataset, maybe_test_dataset = await config.dataset_builder()
-    # Build rollout strategy and error counter from config
+    # Build rollout strategy and error counter from config. The counter is always
+    # on: a recipe may skip a group by returning None instead of raising, and those
+    # skips (plus the rollout_errors recorded on a surviving group) are the only
+    # way an infrastructure failure reaches metrics.jsonl.
     strategy = config.effective_rollout_strategy()
-    error_counter = RolloutErrorCounter() if strategy.catches_group_errors else None
+    error_counter = RolloutErrorCounter()
 
     evaluators = [evaluator() for evaluator in config.evaluator_builders]
     if maybe_test_dataset is not None:
