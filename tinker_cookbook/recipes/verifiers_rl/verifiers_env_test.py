@@ -178,21 +178,60 @@ class TestConvertEpisodesToTrajectoryGroup:
         with pytest.raises(ValueError, match="single-agent"):
             convert_episodes_to_trajectory_group([episode])
 
-    def test_branched_trace_is_rejected(self) -> None:
+    def test_branched_trace_folds_into_one_trajectory(self) -> None:
+        """A trace with two root-to-leaf paths — what a context-summary handoff
+        produces — is still one trajectory: every branch is the policy's own
+        tokens, and the group keeps exactly one entry per episode."""
         from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
             convert_episodes_to_trajectory_group,
         )
 
-        # Two assistant leaves off the same user root: two branches.
+        #      0 user [1]
+        #       ├── 1 assistant [2]
+        #       │     └── 4 assistant [3]
+        #       └── 2 user [10] ── 3 assistant [4]
         episode = _episode(
             nodes=[
                 _user_node([1]),
                 _assistant_node(parent=0, scaffold=[], sampled=[2], logprobs=[-0.1]),
-                _assistant_node(parent=0, scaffold=[], sampled=[3], logprobs=[-0.2]),
+                _user_node([10], parent=0),
+                _assistant_node(parent=2, scaffold=[], sampled=[4], logprobs=[-0.2]),
+                _assistant_node(parent=1, scaffold=[], sampled=[3], logprobs=[-0.3]),
             ]
         )
-        with pytest.raises(ValueError, match="branches"):
-            convert_episodes_to_trajectory_group([episode])
+        assert len(episode.traces[0].branches) == 2
+        group = convert_episodes_to_trajectory_group([episode])
+
+        [trajectory] = group.trajectories_G
+        spans = {(tuple(t.ob.to_ints()), tuple(t.ac.tokens)) for t in trajectory.transitions}
+        assert spans == {((1,), (2,)), ((1, 2), (3,)), ((1, 10), (4,))}
+        assert len(trajectory.transitions) == 3
+        assert sum(t.episode_done for t in trajectory.transitions) == 1
+
+    def test_shared_node_is_trained_once(self) -> None:
+        """A fork below a sampled turn puts that turn on both branches; it must
+        be emitted once, with its own context, not twice."""
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        #      0 user [1] ── 1 assistant [2]
+        #                       ├── 2 user [10]
+        #                       └── 3 assistant [4]
+        episode = _episode(
+            nodes=[
+                _user_node([1]),
+                _assistant_node(parent=0, scaffold=[], sampled=[2], logprobs=[-0.1]),
+                _user_node([10], parent=1),
+                _assistant_node(parent=1, scaffold=[], sampled=[4], logprobs=[-0.2]),
+            ]
+        )
+        assert len(episode.traces[0].branches) == 2
+        group = convert_episodes_to_trajectory_group([episode])
+
+        [trajectory] = group.trajectories_G
+        assert [t.ac.tokens for t in trajectory.transitions] == [[2], [4]]
+        assert [t.ob.to_ints() for t in trajectory.transitions] == [[1], [1, 2]]
 
     def test_errored_trace_is_failed(self) -> None:
         """A trace that errored keeps its tokens on the graph but must not train."""
@@ -298,6 +337,145 @@ class TestConvertEpisodesToTrajectoryGroup:
         assert datum.loss_fn_inputs["target_tokens"].tolist() == [2, 3, 4, 5]
 
 
+class TestInfrastructureFailures:
+    """An outage is not a policy failure: it must not become a reward-0 sample."""
+
+    @staticmethod
+    def _good() -> "vf.Episode":
+        import verifiers.v1 as vf
+
+        return _episode(
+            nodes=[
+                _user_node([1, 2]),
+                _assistant_node(parent=0, scaffold=[], sampled=[3], logprobs=[-0.1]),
+            ],
+            rewards={"correct": vf.Reward(score=1.0)},
+        )
+
+    @staticmethod
+    def _casualty(error_type: str, task) -> "vf.Episode":
+        import verifiers.v1 as vf
+
+        episode = vf.Episode(task=task, traces=[], ok=False)
+        episode.errors.append(vf.Error(type=error_type, message="the sandbox went away"))
+        return episode
+
+    def test_infra_casualty_is_dropped_not_trained(self) -> None:
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        good = self._good()
+        episodes = [good for _ in range(7)] + [self._casualty("ConnectionResetError", good.task)]
+        group = convert_episodes_to_trajectory_group(episodes)
+
+        assert group is not None
+        # Seven samples, all still rewarded 1.0: the dead sandbox does not drag
+        # the group mean down and hand its siblings a fabricated advantage.
+        assert group.final_rewards_G == [1.0] * 7
+        assert [error.error_type for error in group.rollout_errors] == ["ConnectionResetError"]
+
+    def test_group_below_the_floor_is_skipped(self) -> None:
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        good = self._good()
+        episodes = [good for _ in range(5)] + [
+            self._casualty("RemoteDisconnected", good.task) for _ in range(3)
+        ]
+        # 5 of 8 survivors is below ceil(0.75 * 8) = 6: a baseline that small is
+        # noisier than the signal it carries.
+        assert convert_episodes_to_trajectory_group(episodes) is None
+        assert convert_episodes_to_trajectory_group(episodes, min_successful=5) is not None
+
+    def test_recovered_attempt_errors_do_not_drop_an_ok_episode(self) -> None:
+        """verifiers keeps the errors of attempts that were later retried
+        successfully; a success stamp still means the episode is fine."""
+        import verifiers.v1 as vf
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        episode = self._good()
+        episode.errors.append(vf.Error(type="SandboxError", message="first attempt died"))
+        group = convert_episodes_to_trajectory_group([episode])
+
+        assert group is not None
+        assert group.final_rewards_G == [1.0]
+        assert group.rollout_errors == []
+
+    def test_policy_failure_still_trains_as_reward_zero(self) -> None:
+        """A failure the policy owns keeps its slot, so centering sees it."""
+        import verifiers.v1 as vf
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        good = self._good()
+        policy_failure = vf.Episode(task=good.task, traces=[], ok=False)
+        policy_failure.errors.append(vf.Error(type="BadRequestError", message="too long"))
+        group = convert_episodes_to_trajectory_group(
+            [good, policy_failure, *[good for _ in range(6)]]
+        )
+
+        assert group is not None
+        assert group.final_rewards_G == [1.0, 0.0] + [1.0] * 6
+        assert group.metrics_G[1] == {"rollout_failed": 1.0}
+
+    def test_provider_error_distinguishes_4xx_policy_vs_5xx_or_429_infra(self) -> None:
+        import verifiers.v1 as vf
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            episode_infra_error,
+        )
+
+        good = self._good()
+        bad_400 = vf.Episode(task=good.task, traces=[], ok=False)
+        bad_400.errors.append(vf.Error(type="ProviderError", message="context too long", status_code=400))
+        assert episode_infra_error(bad_400) is None
+
+        bad_429 = vf.Episode(task=good.task, traces=[], ok=False)
+        bad_429.errors.append(vf.Error(type="ProviderError", message="rate limited", status_code=429))
+        assert episode_infra_error(bad_429) == "ProviderError"
+
+        bad_503 = vf.Episode(task=good.task, traces=[], ok=False)
+        bad_503.errors.append(vf.Error(type="ProviderError", message="upstream down", status_code=503))
+        assert episode_infra_error(bad_503) == "ProviderError"
+
+
+class TestRolloutErrorMetrics:
+    def test_skipped_group_is_counted(self) -> None:
+        from tinker_cookbook.rl.rollouts import RolloutErrorCounter
+
+        counter = RolloutErrorCounter()
+        counter.ingest(None)
+        assert counter.get_metrics()["rollout_errors/groups_skipped"] == 1.0
+
+    def test_none_group_survives_the_constant_reward_filter(self) -> None:
+        import asyncio
+        from unittest.mock import patch
+
+        from tinker_cookbook.rl import rollouts
+
+        async def no_group(*args, **kwargs):
+            return None
+
+        with patch.object(rollouts, "do_group_rollout", no_group):
+            result = asyncio.run(
+                rollouts.do_group_rollout_and_filter_constant_reward(
+                    sampling_client=None,
+                    env_group_builder=object(),
+                    max_tokens=8,
+                    temperature=1.0,
+                    do_remove_constant_reward_groups=True,
+                )
+            )
+        assert result is None
+
+
 class TestNonTrainableBranches:
     """A rejected compaction attempt is a dangling leaf verifiers marks non-trainable."""
 
@@ -346,3 +524,4 @@ class TestNonTrainableBranches:
         assert [getattr(b, "trainable", None) for b in episode.traces[0].branches] == [False]
         with pytest.raises(ValueError, match="compaction"):
             convert_episodes_to_trajectory_group([episode])
+
