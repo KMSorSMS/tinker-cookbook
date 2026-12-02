@@ -35,6 +35,10 @@ class CLIConfig:
     lora_rank: int = 32
     renderer_name: str | None = "qwen3_5_disable_thinking"
 
+    # Re-sample a whole batch whose every group an outage skipped, instead of
+    # spending a training step on nothing. See `train.Config.batch_retries`.
+    batch_retries: int = 5
+
     # environment configuration
     vf_env_id: str = "reverse-text"
     vf_env_args: str | None = None  # JSON vf.EnvConfig data merged over the taskset id
@@ -153,6 +157,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         save_every=cli_config.save_every,
         stream_minibatch_config=None,
         max_steps=cli_config.max_steps,
+        batch_retries=cli_config.batch_retries,
     )
 
     async with generate_server, vf_env.serving():
