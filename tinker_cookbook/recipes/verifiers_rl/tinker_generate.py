@@ -83,15 +83,23 @@ class TinkerGenerateServer:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.stop()
 
-    def train_client_config(self, renderer_model_name: str) -> vf.TrainClientConfig:
+    def train_client_config(
+        self, renderer_model_name: str, *, tokenizer_path: str | None = None
+    ) -> vf.TrainClientConfig:
         """The verifiers client config that samples through this endpoint.
 
-        ``renderer_model_name`` pins the tokenizer/renderer that the train
-        client builds prompts with; it must match the Tinker base model being
-        sampled, or token IDs would come from one vocabulary and go to another.
+        ``renderer_model_name`` identifies the base model for renderer selection.
+        ``tokenizer_path`` can point to a local copy of that model's tokenizer.
         """
         if not self.base_url:
             raise RuntimeError("server is not running; call start() first")
+        renderer = None
+        if tokenizer_path:
+            from renderers import config_from_name
+            from renderers.base import MODEL_RENDERER_MAP
+
+            # Auto-selection normally looks up the model ID in tokenizer.name_or_path.
+            renderer = config_from_name(MODEL_RENDERER_MAP.get(renderer_model_name, "auto"))
         return vf.TrainClientConfig.model_validate(
             {
                 "base_url": self.base_url,
@@ -99,7 +107,8 @@ class TinkerGenerateServer:
                 # PRIME_API_KEY config resolution does not kick in for this
                 # loopback endpoint.
                 "api_key_var": "TINKER_GENERATE_API_KEY",
-                "renderer_model_name": renderer_model_name,
+                "renderer_model_name": tokenizer_path or renderer_model_name,
+                "renderer": renderer,
             }
         )
 
@@ -175,6 +184,11 @@ class TinkerGenerateServer:
         return web.json_response(
             {
                 "request_id": uuid.uuid4().hex,
+                "usage": {
+                    "prompt_tokens": len(token_ids),
+                    "completion_tokens": len(completion_ids),
+                    "total_tokens": len(token_ids) + len(completion_ids),
+                },
                 "choices": [
                     {
                         "index": 0,

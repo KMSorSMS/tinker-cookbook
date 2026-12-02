@@ -53,7 +53,11 @@ def compute_kl_sample_train(
             all_diffs.append(logprob_diff)
             all_sampling_logprobs.append(sampling_logprobs_actions)
 
-    assert all_diffs
+    if not all_diffs:
+        # No datum in this step carried an action token: the whole batch died
+        # before sampling (e.g. every sandbox was unreachable). There is no KL
+        # to measure, so report nothing instead of concatenating an empty list.
+        return {}
     flat_diffs = torch.cat(all_diffs)
     kl_sample_train_v1 = flat_diffs.mean().item()
     kl_sample_train_v2 = 0.5 * (flat_diffs**2).mean().item()
@@ -91,6 +95,8 @@ async def compute_post_kl(
             - ``kl_pre_post_v1``: Mean logprob difference (first-order KL estimate).
             - ``kl_pre_post_v2``: Half mean squared logprob difference (second-order KL).
     """
+    if not data_D:
+        return {}
     # Compute logprobs at all data items
     # This is a bit ugly, but we first reconstruct the original sequence from before we did the
     # shifting to get the inputs and targets.

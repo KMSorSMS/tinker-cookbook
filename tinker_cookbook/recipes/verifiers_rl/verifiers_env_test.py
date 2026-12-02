@@ -178,21 +178,60 @@ class TestConvertEpisodesToTrajectoryGroup:
         with pytest.raises(ValueError, match="single-agent"):
             convert_episodes_to_trajectory_group([episode])
 
-    def test_branched_trace_is_rejected(self) -> None:
+    def test_branched_trace_folds_into_one_trajectory(self) -> None:
+        """A trace with two root-to-leaf paths — what a context-summary handoff
+        produces — is still one trajectory: every branch is the policy's own
+        tokens, and the group keeps exactly one entry per episode."""
         from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
             convert_episodes_to_trajectory_group,
         )
 
-        # Two assistant leaves off the same user root: two branches.
+        #      0 user [1]
+        #       ├── 1 assistant [2]
+        #       │     └── 4 assistant [3]
+        #       └── 2 user [10] ── 3 assistant [4]
         episode = _episode(
             nodes=[
                 _user_node([1]),
                 _assistant_node(parent=0, scaffold=[], sampled=[2], logprobs=[-0.1]),
-                _assistant_node(parent=0, scaffold=[], sampled=[3], logprobs=[-0.2]),
+                _user_node([10], parent=0),
+                _assistant_node(parent=2, scaffold=[], sampled=[4], logprobs=[-0.2]),
+                _assistant_node(parent=1, scaffold=[], sampled=[3], logprobs=[-0.3]),
             ]
         )
-        with pytest.raises(ValueError, match="branches"):
-            convert_episodes_to_trajectory_group([episode])
+        assert len(episode.traces[0].branches) == 2
+        group = convert_episodes_to_trajectory_group([episode])
+
+        [trajectory] = group.trajectories_G
+        spans = {(tuple(t.ob.to_ints()), tuple(t.ac.tokens)) for t in trajectory.transitions}
+        assert spans == {((1,), (2,)), ((1, 2), (3,)), ((1, 10), (4,))}
+        assert len(trajectory.transitions) == 3
+        assert sum(t.episode_done for t in trajectory.transitions) == 1
+
+    def test_shared_node_is_trained_once(self) -> None:
+        """A fork below a sampled turn puts that turn on both branches; it must
+        be emitted once, with its own context, not twice."""
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        #      0 user [1] ── 1 assistant [2]
+        #                       ├── 2 user [10]
+        #                       └── 3 assistant [4]
+        episode = _episode(
+            nodes=[
+                _user_node([1]),
+                _assistant_node(parent=0, scaffold=[], sampled=[2], logprobs=[-0.1]),
+                _user_node([10], parent=1),
+                _assistant_node(parent=1, scaffold=[], sampled=[4], logprobs=[-0.2]),
+            ]
+        )
+        assert len(episode.traces[0].branches) == 2
+        group = convert_episodes_to_trajectory_group([episode])
+
+        [trajectory] = group.trajectories_G
+        assert [t.ac.tokens for t in trajectory.transitions] == [[2], [4]]
+        assert [t.ob.to_ints() for t in trajectory.transitions] == [[1], [1, 2]]
 
     def test_errored_trace_is_failed(self) -> None:
         """A trace that errored keeps its tokens on the graph but must not train."""

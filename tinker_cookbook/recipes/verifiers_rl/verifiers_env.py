@@ -9,6 +9,7 @@ those into a ``TrajectoryGroup``.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from contextvars import ContextVar
 
@@ -27,6 +28,8 @@ from tinker_cookbook.rl.types import (
     Transition,
 )
 
+logger = logging.getLogger(__name__)
+
 _vf_env_ctx: ContextVar[vf.Env | None] = ContextVar("vf_env", default=None)
 
 
@@ -38,6 +41,21 @@ def set_vf_env(env: vf.Env) -> None:
 def get_vf_env() -> vf.Env | None:
     """Get the verifiers environment from the current context."""
     return _vf_env_ctx.get()
+
+
+_batch_annotation_tracker_ctx: ContextVar[object | None] = ContextVar(
+    "_batch_annotation_tracker_ctx", default=None
+)
+
+
+def set_batch_annotation_tracker(tracker: object | None) -> None:
+    """Register the active batch annotation tracker in the current context."""
+    _batch_annotation_tracker_ctx.set(tracker)
+
+
+def get_batch_annotation_tracker() -> object | None:
+    """Get the active batch annotation tracker from the current context."""
+    return _batch_annotation_tracker_ctx.get()
 
 
 def _deep_merge(base: dict, override: dict) -> dict:
@@ -73,11 +91,21 @@ def _trace_metrics(trace: vf.Trace, failed: bool = False) -> Metrics:
 def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metrics]:
     """One episode -> (trajectory, final reward, metrics).
 
+    Verifiers intends every trainable branch of a trace to be trained: context
+    summarization hands the task to a fresh agent instance ("Briefly continue
+    this task"), so a long rollout legitimately carries several root-to-leaf
+    paths, all of them the policy's own actions. They are folded into ONE
+    trajectory (the group therefore keeps exactly ``group_size`` trajectories,
+    so reward centering stays correct) and ``trajectory_to_data`` splits it into
+    one datum per non-prefix segment, every datum sharing this episode's
+    advantage. Nodes shared by two branches (a forked turn) are emitted once, so
+    each sampled token is trained exactly once, with its true context.
+
     A failed episode (not ``ok``, no trace, a trace that is not ``ok``, or a
     trace with no sampled tokens) becomes an empty trajectory with a one-hot
     ``rollout_failed`` metric: it contributes no training tokens but stays in
     the group, so reward centering sees the failure instead of the group
-    silently shrinking. Standing this recipe cannot train (a non-trainable
+    silently shrinking. Something this recipe cannot train (a non-trainable
     agent, or a trace whose only branches are non-trainable) is rejected rather
     than skipped, for the same reason; a non-trainable branch beside the real
     path is excluded, as verifiers intends.
@@ -109,13 +137,8 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
     if not episode.ok or not trace.ok:
         return failed, trace.reward, _trace_metrics(trace, failed=True)
     # verifiers marks a rejected compaction attempt (a leaf the harness never
-    # resumed from) as a non-trainable branch.
+    # resumed from) as a non-trainable branch; those are not training data.
     branches = [b for b in trace.branches if b.trainable]
-    if len(branches) > 1:
-        raise ValueError(
-            f"trace has {len(branches)} trainable branches; this recipe trains linear "
-            "rollouts (one root-to-leaf path per trace)"
-        )
     if not branches:
         if trace.branches:
             raise ValueError(
@@ -123,42 +146,51 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
                 "from; verifiers marks them non-trainable and this recipe cannot train them"
             )
         return failed, trace.reward, _trace_metrics(trace, failed=True)
-    branch = branches[0]
 
-    # Walk the branch: every sampled node is one action, and its observation is
-    # the full token context before it (previous nodes plus the node's own
-    # unsampled generation-prompt scaffold). Observations therefore extend each
-    # other by prefix, which trajectory_to_data merges into a single datum.
+    # Walk every branch. Each branch has its own context (a handoff branch starts
+    # from the summary prompt), and a node shared with an earlier branch is only
+    # emitted the first time it is seen.
     spans: list[tuple[list[int], list[int], list[float]]] = []
-    context: list[int] = []
-    for node in branch.nodes:
-        # verifiers stores per-token streams as numpy arrays; tinker takes lists.
-        token_ids, mask, node_logprobs = (
-            node.token_ids.tolist(),
-            node.mask.tolist(),
-            node.logprobs.tolist(),
-        )
-        num_sampled = sum(mask)
-        if not node.sampled or num_sampled == 0:
+    emitted: set[int] = set()
+    for branch in branches:
+        context: list[int] = []
+        for node in branch.nodes:
+            # verifiers stores per-token streams as numpy arrays; tinker takes lists.
+            token_ids, mask, node_logprobs = (
+                node.token_ids.tolist(),
+                node.mask.tolist(),
+                node.logprobs.tolist(),
+            )
+            num_sampled = sum(mask)
+            if not node.sampled or num_sampled == 0:
+                context.extend(token_ids)
+                continue
+            if not all(mask[len(mask) - num_sampled :]):
+                raise ValueError(
+                    "sampled tokens are not a suffix of the assistant node; cannot map "
+                    "this trace onto (observation, action) transitions"
+                )
+            if len(node_logprobs) != num_sampled:
+                raise ValueError(
+                    f"assistant node carries {len(node_logprobs)} logprobs for {num_sampled} "
+                    "sampled tokens; the generate endpoint must return one logprob per token"
+                )
+            if id(node) not in emitted:
+                emitted.add(id(node))
+                scaffold = token_ids[: len(token_ids) - num_sampled]
+                sampled = token_ids[len(token_ids) - num_sampled :]
+                spans.append((context + scaffold, sampled, node_logprobs))
             context.extend(token_ids)
-            continue
-        if not all(mask[len(mask) - num_sampled :]):
-            raise ValueError(
-                "sampled tokens are not a suffix of the assistant node; cannot map "
-                "this trace onto (observation, action) transitions"
-            )
-        if len(node_logprobs) != num_sampled:
-            raise ValueError(
-                f"assistant node carries {len(node_logprobs)} logprobs for {num_sampled} "
-                "sampled tokens; the generate endpoint must return one logprob per token"
-            )
-        scaffold = token_ids[: len(token_ids) - num_sampled]
-        sampled = token_ids[len(token_ids) - num_sampled :]
-        spans.append((context + scaffold, sampled, node_logprobs))
-        context.extend(token_ids)
 
     if not spans:
         return failed, trace.reward, _trace_metrics(trace, failed=True)
+    if len(branches) > 1:
+        logger.info(
+            "trace carries %d trainable branches; folding %d sampled spans into one "
+            "trajectory (one datum per segment)",
+            len(branches),
+            len(spans),
+        )
     transitions = [
         Transition(
             ob=tinker.ModelInput.from_ints(observation),
@@ -168,7 +200,9 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
         )
         for index, (observation, action, logprobs) in enumerate(spans)
     ]
-    trajectory = Trajectory(transitions=transitions, final_ob=tinker.ModelInput.from_ints(context))
+    trajectory = Trajectory(
+        transitions=transitions, final_ob=tinker.ModelInput.from_ints(context)
+    )
     return trajectory, trace.reward, _trace_metrics(trace)
 
 
@@ -188,7 +222,6 @@ def convert_episodes_to_trajectory_group(episodes: Sequence[vf.Episode]) -> Traj
         metrics_G=metrics_G,
     )
 
-
 class VerifiersRLDataset(RLDataset):
     def __init__(self, tasks: list[vf.Task], vf_env: vf.Env, groups_per_batch: int):
         self.tasks = tasks
@@ -202,9 +235,20 @@ class VerifiersRLDataset(RLDataset):
         start = index * self.groups_per_batch
         end = min(len(self.tasks), start + self.groups_per_batch)
         return [
-            VerifiersEnvGroupBuilder(vf_env=self.vf_env, task=self.tasks[j])
+            VerifiersEnvGroupBuilder(vf_env=self.vf_env, task=self.tasks[j], step=index)
             for j in range(start, end)
         ]
+
+    def on_batch_complete(
+        self,
+        batch_idx: int,
+        builders: Sequence[EnvGroupBuilder],
+        trajectory_groups: Sequence[TrajectoryGroup],
+    ) -> None:
+        del builders
+        tracker = get_batch_annotation_tracker()
+        if tracker is not None:
+            tracker.commit_batch(batch_idx, trajectory_groups)  # type: ignore[attr-defined]
 
 
 @chz.chz
@@ -243,9 +287,10 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
     override in train.py is a closure over shared state).
     """
 
-    def __init__(self, vf_env: vf.Env, task: vf.Task):
+    def __init__(self, vf_env: vf.Env, task: vf.Task, *, step: int | None = None):
         self.vf_env = vf_env
         self.task = task
+        self.step = step
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
@@ -263,6 +308,7 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
             )
         self.vf_env = vf_env
         self.task = state["task"]
+        self.step = state.get("step")
 
     async def make_envs(self):
         return []  # unused: train.py overrides the group rollout wholesale

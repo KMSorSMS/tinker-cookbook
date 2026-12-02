@@ -326,9 +326,16 @@ async def train_step(
             loss_fn="importance_sampling",
         )
     """
-    batches = split_list(data_D, min(num_substeps, len(data_D)))
-    if not batches:
+    if not data_D:
+        # Every rollout in this step produced zero sampled tokens, e.g. the whole
+        # batch hit an infrastructure failure. There is nothing to learn from, so
+        # skip the update instead of crashing in split_list(0).
+        logger.warning(
+            "train_step: no datums to train on; skipping this optimizer update "
+            "(the step is counted, the policy is unchanged)"
+        )
         return []
+    batches = split_list(data_D, min(num_substeps, len(data_D)))
 
     adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
     training_logprobs_D: list[torch.Tensor] = []
@@ -437,6 +444,8 @@ class Config:
     dataset_builder: RLDatasetBuilder
     # Model name (base weights) to train.
     model_name: str
+    # Optional local tokenizer directory for decoding training trajectories.
+    tokenizer_path: str | None = None
     # Slug identifying the recipe driving this run (e.g. "recipe_math_rl").
     # Attached as user_metadata on the ServiceClient so all downstream
     # training/sampling calls inherit it.
@@ -838,6 +847,11 @@ async def do_sync_training_with_stream_minibatch(
                     for group in full_batch_wrapped_trajectory_groups
                 ],
                 store=ml_logger.store,
+            )
+            dataset.on_batch_complete(
+                i_batch,
+                [group.env_group_builder for group in full_batch_wrapped_trajectory_groups],
+                [group.trajectory_group for group in full_batch_wrapped_trajectory_groups],
             )
 
         # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
@@ -1834,6 +1848,7 @@ async def do_sync_training(
                 )
 
                 metrics.update(train_step_metrics)
+                dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
 
                 # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
                 if checkpoint_mgr is not None:
@@ -1968,7 +1983,7 @@ async def main(
         )
 
     # Get tokenizer.
-    tokenizer = get_tokenizer(config.model_name)
+    tokenizer = get_tokenizer(config.tokenizer_path or config.model_name)
 
     # Create dataset from thunk
     dataset, maybe_test_dataset = await config.dataset_builder()

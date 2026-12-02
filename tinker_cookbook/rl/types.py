@@ -485,6 +485,14 @@ class RLDataset(ABC):
         """
         pass
 
+    def on_batch_complete(
+        self,
+        batch_idx: int,
+        builders: Sequence[EnvGroupBuilder],
+        trajectory_groups: Sequence[TrajectoryGroup],
+    ) -> None:
+        """Optional hook invoked once a batch finishes sampling and ships to training."""
+
 
 @chz.chz
 class RLDatasetBuilder:
