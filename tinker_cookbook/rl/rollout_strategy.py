@@ -22,11 +22,19 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from tinker_cookbook.completers import TokenCompleter
+from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
 from tinker_cookbook.exceptions import AllTrajectoriesFailedError, ConfigurationError
 from tinker_cookbook.rl.types import Env, EnvGroupBuilder, RolloutError, Trajectory
+from tinker_cookbook.utils.determinism import derive_seed
 
 logger = logging.getLogger(__name__)
+
+
+def _policy_for_trajectory(policy: TokenCompleter, idx: int, attempt: int = 0) -> TokenCompleter:
+    if isinstance(policy, TinkerTokenCompleter) and policy.seed is not None:
+        seed = derive_seed(policy.seed, idx) if attempt == 0 else derive_seed(policy.seed, idx, attempt)
+        return policy.with_seed(seed)
+    return policy
 
 
 @dataclass(frozen=True)
@@ -119,7 +127,9 @@ class FailFast(RolloutStrategy):
 
         envs = await env_group_builder.make_envs()
         trajectories: list[Trajectory] = list(
-            await asyncio.gather(*[do_single_rollout(policy, env) for env in envs])
+            await asyncio.gather(
+                *[do_single_rollout(_policy_for_trajectory(policy, idx), env) for idx, env in enumerate(envs)]
+            )
         )
         return RolloutResult(trajectories=trajectories, envs=envs, errors=[])
 
@@ -188,31 +198,30 @@ class RetryOnFailure(RolloutStrategy):
         envs = await env_group_builder.make_envs()
         timeout = self.per_rollout_timeout if self.per_rollout_timeout > 0 else None
 
-        def _launch(env: Env) -> asyncio.Task[Trajectory]:
-            coro = do_single_rollout(policy, env)
+        def _launch(idx: int, env: Env, attempt: int) -> asyncio.Task[Trajectory]:
+            coro = do_single_rollout(_policy_for_trajectory(policy, idx, attempt), env)
             if timeout is not None:
                 coro = asyncio.wait_for(coro, timeout=timeout)
             return asyncio.create_task(coro)
 
-        # Map task -> env for tracking
-        task_to_env: dict[asyncio.Task[Trajectory], Env] = {}
-        for env in envs:
-            task = _launch(env)
-            task_to_env[task] = env
+        # Map task -> (original env index, env, retry attempt) so output order is deterministic.
+        task_to_entry: dict[asyncio.Task[Trajectory], tuple[int, Env, int]] = {}
+        for idx, env in enumerate(envs):
+            task = _launch(idx, env, 0)
+            task_to_entry[task] = (idx, env, 0)
 
-        trajectories: list[Trajectory] = []
-        surviving_envs: list[Env] = []
+        completed: dict[int, tuple[Trajectory, Env]] = {}
         errors: list[RolloutError] = []
         retries_remaining = self.max_retries
-        pending: set[asyncio.Task[Trajectory]] = set(task_to_env.keys())
+        pending: set[asyncio.Task[Trajectory]] = set(task_to_entry.keys())
 
         while pending:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
+                idx, env, attempt = task_to_entry[task]
                 try:
                     traj = task.result()
-                    trajectories.append(traj)
-                    surviving_envs.append(task_to_env[task])
+                    completed[idx] = (traj, env)
                 except (asyncio.CancelledError, KeyboardInterrupt):
                     # Never swallow cancellation — cancel remaining and propagate
                     for t in pending:
@@ -243,8 +252,9 @@ class RetryOnFailure(RolloutStrategy):
                         # envs the unused containers get GC'd.
                         new_envs = await env_group_builder.make_envs()
                         new_env = new_envs[0]
-                        new_task = _launch(new_env)
-                        task_to_env[new_task] = new_env
+                        next_attempt = attempt + 1
+                        new_task = _launch(idx, new_env, next_attempt)
+                        task_to_entry[new_task] = (idx, new_env, next_attempt)
                         pending.add(new_task)
                     else:
                         # Budget exhausted — cancel remaining and re-raise.
@@ -259,9 +269,10 @@ class RetryOnFailure(RolloutStrategy):
                         await asyncio.gather(*pending, return_exceptions=True)
                         raise exc
 
+        ordered = [completed[idx] for idx in sorted(completed)]
         return RolloutResult(
-            trajectories=trajectories,
-            envs=surviving_envs,
+            trajectories=[traj for traj, _ in ordered],
+            envs=[env for _, env in ordered],
             errors=errors,
         )
 

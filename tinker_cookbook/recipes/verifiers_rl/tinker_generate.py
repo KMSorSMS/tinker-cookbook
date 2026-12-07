@@ -21,6 +21,8 @@ import tinker
 import verifiers.v1 as vf
 from aiohttp import web
 
+from tinker_cookbook.utils.determinism import derive_seed
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,10 +51,13 @@ class TinkerGenerateServer:
     def __init__(self, sampling_client: tinker.SamplingClient | None = None) -> None:
         self._sampling_client = sampling_client
         self._runner: web.AppRunner | None = None
+        self._seed_turns: dict[int, int] = {}
         self.base_url = ""
 
     def set_sampling_client(self, sampling_client: tinker.SamplingClient) -> None:
         """Point the endpoint at a new policy checkpoint."""
+        if sampling_client is not self._sampling_client:
+            self._seed_turns.clear()
         self._sampling_client = sampling_client
 
     async def start(self) -> None:
@@ -154,12 +159,20 @@ class TinkerGenerateServer:
             )
         stop = sampling_params.get("stop_token_ids") or None
         max_tokens = sampling_params.get("max_tokens")
+        raw_seed = sampling_params.get("seed")
+        if raw_seed is not None:
+            base_seed = int(raw_seed)
+            turn_idx = self._seed_turns.get(base_seed, 0)
+            self._seed_turns[base_seed] = turn_idx + 1
+            effective_seed: int | None = derive_seed(base_seed, turn_idx)
+        else:
+            effective_seed = None
         params = tinker.SamplingParams(
             max_tokens=int(max_tokens) if max_tokens is not None else None,
             temperature=float(sampling_params.get("temperature", 1.0)),
             top_p=float(sampling_params.get("top_p", 1.0)),
             top_k=int(sampling_params.get("top_k", -1)),
-            seed=sampling_params.get("seed"),
+            seed=effective_seed,
             stop=[int(t) for t in stop] if stop else None,
         )
         try:

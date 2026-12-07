@@ -419,6 +419,7 @@ class _RolloutTask:
     enable_logging: bool
     strategy: RolloutStrategy = field(default_factory=FailFast)
     termination: TerminationRewardPolicy | None = None
+    rollout_seed: int | None = None
 
 
 def _run_rollout_sync(task: _RolloutTask) -> TrajectoryGroup | None:
@@ -437,6 +438,7 @@ def _run_rollout_sync(task: _RolloutTask) -> TrajectoryGroup | None:
             task.enable_logging,
             strategy=task.strategy,
             termination=task.termination,
+            rollout_seed=task.rollout_seed,
         )
     )
 
@@ -451,6 +453,7 @@ async def do_group_rollout_and_filter_constant_reward(
     enable_logging: bool = True,
     strategy: RolloutStrategy | None = None,
     termination: TerminationRewardPolicy | None = None,
+    rollout_seed: int | None = None,
 ) -> TrajectoryGroup | None:
     """Run a group rollout, optionally dispatching to an external executor.
 
@@ -513,6 +516,7 @@ async def do_group_rollout_and_filter_constant_reward(
             enable_logging=enable_logging,
             strategy=strategy,
             termination=termination,
+            rollout_seed=rollout_seed,
         )
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(executor, _run_rollout_sync, task)
@@ -526,6 +530,7 @@ async def do_group_rollout_and_filter_constant_reward(
         enable_logging,
         strategy=strategy,
         termination=termination,
+        rollout_seed=rollout_seed,
     )
 
 
@@ -538,11 +543,14 @@ async def _do_group_rollout_and_filter_constant_reward_impl(
     enable_logging: bool = True,
     strategy: RolloutStrategy | None = None,
     termination: TerminationRewardPolicy | None = None,
+    rollout_seed: int | None = None,
 ) -> TrajectoryGroup | None:
     if strategy is None:
         strategy = FailFast()
 
-    policy = TinkerTokenCompleter(sampling_client, max_tokens=max_tokens, temperature=temperature)
+    policy = TinkerTokenCompleter(
+        sampling_client, max_tokens=max_tokens, temperature=temperature, seed=rollout_seed
+    )
 
     try:
         with logtree.optional_enable_logging(enable_logging):

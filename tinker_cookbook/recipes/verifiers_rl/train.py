@@ -31,6 +31,7 @@ from tinker_cookbook.rl import rollouts, train
 from tinker_cookbook.rl.rollout_limits import TerminationRewardPolicy
 from tinker_cookbook.rl.rollout_strategy import RolloutStrategy
 from tinker_cookbook.rl.types import EnvGroupBuilder, TrajectoryGroup
+from tinker_cookbook.utils.determinism import derive_seed, seed_everything
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class CLIConfig:
     vf_env_args: str | None = None  # JSON vf.EnvConfig data merged over the taskset id
     dataset_n: int = -1
     dataset_seed: int | None = None
+    num_epochs: int = 1
 
     # training hyperparameters
     group_size: int = 8
@@ -73,9 +75,17 @@ class CLIConfig:
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
     max_steps: int | None = None
+    seed: int | None = None
+    deterministic: bool = False
 
 
 async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
+    if cli_config.deterministic and cli_config.seed is None:
+        raise ValueError("deterministic=True requires an explicit seed")
+    if cli_config.seed is not None:
+        seed_everything(cli_config.seed)
+    dataset_seed = cli_config.dataset_seed if cli_config.dataset_seed is not None else cli_config.seed
+
     model_name_short = cli_config.model_name.replace("/", "-")
     date_and_time = datetime.now().strftime("%Y-%m-%d-%H-%M")
     run_name = (
@@ -116,20 +126,27 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         # but unused: the verifiers environment runs and scores each episode
         # itself.
         del strategy, termination
-        generate_server.set_sampling_client(cast(TinkerTokenCompleter, policy).sampling_client)
-        ctx = vf.ModelContext(
-            model=cli_config.model_name,
-            client=generate_server.train_client_config(
-                cli_config.model_name, tokenizer_path=cli_config.tokenizer_path
-            ),
-            sampling=vf.SamplingConfig.model_validate(
-                {
-                    "max_tokens": cli_config.max_tokens,
-                    "temperature": cli_config.temperature,
-                    **sampling_extra,
-                }
-            ),
+        tinker_policy = cast(TinkerTokenCompleter, policy)
+        generate_server.set_sampling_client(tinker_policy.sampling_client)
+        group_seed = tinker_policy.seed
+        client_cfg = generate_server.train_client_config(
+            cli_config.model_name, tokenizer_path=cli_config.tokenizer_path
         )
+
+        def _make_ctx(slot_idx: int) -> vf.ModelContext:
+            sampling_dict = {
+                "max_tokens": cli_config.max_tokens,
+                "temperature": cli_config.temperature,
+                **sampling_extra,
+            }
+            if group_seed is not None:
+                sampling_dict["seed"] = derive_seed(group_seed, slot_idx)
+            return vf.ModelContext(
+                model=cli_config.model_name,
+                client=client_cfg,
+                sampling=vf.SamplingConfig.model_validate(sampling_dict),
+            )
+
         vf_builder = cast(VerifiersEnvGroupBuilder, builder)
         step = vf_builder.step
         task_name = getattr(getattr(vf_builder.task, "data", None), "name", None)
@@ -147,9 +164,9 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         episodes = await asyncio.gather(
             *(
                 vf_builder.vf_env.run_slot(
-                    slot, ctx, rollout_semaphore, on_complete=save_episode
+                    slot, _make_ctx(slot_idx), rollout_semaphore, on_complete=save_episode
                 )
-                for slot in slots
+                for slot_idx, slot in enumerate(slots)
             )
         )
         traj_group = convert_episodes_to_trajectory_group(episodes)
@@ -167,7 +184,8 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         vf_env_args=env_args,
         groups_per_batch=cli_config.groups_per_batch,
         dataset_n=cli_config.dataset_n,
-        dataset_seed=cli_config.dataset_seed,
+        dataset_seed=dataset_seed,
+        num_epochs=cli_config.num_epochs,
     )
 
     config = train.Config(
@@ -189,6 +207,8 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         save_every=cli_config.save_every,
         stream_minibatch_config=None,
         max_steps=cli_config.max_steps,
+        seed=cli_config.seed,
+        deterministic=cli_config.deterministic,
     )
 
     async with generate_server, vf_env.serving():

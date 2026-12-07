@@ -71,6 +71,7 @@ from tinker_cookbook.rl.types import (
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 from tinker_cookbook.utils import logtree, ml_log, trace
+from tinker_cookbook.utils.determinism import derive_seed, seed_everything
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import iteration_dir, safezip, split_list
 
@@ -552,6 +553,10 @@ class Config:
 
     # Maximum number of training iterations. If None, train on the full dataset.
     max_steps: int | None = None
+
+    # Determinism / reproducibility
+    seed: int | None = None
+    deterministic: bool = False
 
     def effective_termination(self) -> TerminationRewardPolicy | None:
         """The termination policy this run trains with.
@@ -1790,6 +1795,11 @@ async def do_sync_training(
                                 enable_logging=i < config.num_groups_to_log,
                                 strategy=strategy,
                                 termination=config.effective_termination(),
+                                rollout_seed=(
+                                    derive_seed(config.seed, i_batch, i)
+                                    if config.seed is not None
+                                    else None
+                                ),
                             )
                             for i, builder in enumerate(env_group_builders_P)
                         ),
@@ -1917,6 +1927,16 @@ async def main(
         asyncio.run(main(config=config))
     """
 
+    if config.deterministic:
+        if config.seed is None:
+            raise ConfigurationError("deterministic=True requires an explicit seed")
+        if config.stream_minibatch_config is not None:
+            raise ConfigurationError("deterministic=True is incompatible with stream_minibatch_config")
+        if config.async_config is not None:
+            raise ConfigurationError("deterministic=True is incompatible with async_config")
+    if config.seed is not None:
+        seed_everything(config.seed)
+
     if rollout_executor is not None:
         set_rollout_executor(rollout_executor)
     ml_logger = ml_log.setup_logging(
@@ -1978,8 +1998,11 @@ async def main(
         )
         logger.info(f"Loaded weights from {config.load_checkpoint_path}")
     else:
+        lora_kwargs: dict[str, Any] = {}
+        if config.seed is not None and config.lora_rank > 0:
+            lora_kwargs["seed"] = config.seed
         training_client = await service_client.create_lora_training_client_async(
-            config.model_name, rank=config.lora_rank, user_metadata=user_metadata
+            config.model_name, rank=config.lora_rank, user_metadata=user_metadata, **lora_kwargs
         )
 
     # Get tokenizer.

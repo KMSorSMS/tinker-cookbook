@@ -6,12 +6,13 @@ The TokenCompleter operates on tokens. This is the version used by RL algorithms
 Evals and other code should use the appropriate interface.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TypeAlias
 
 import tinker
 
 from tinker_cookbook import renderers
+from tinker_cookbook.utils.determinism import derive_seed
 
 # Interfaces
 
@@ -109,6 +110,17 @@ class TinkerTokenCompleter(TokenCompleter):
     max_tokens: int
     temperature: float = 1.0
     context_window: int | None = None
+    seed: int | None = None
+    _turn: int = field(default=0, init=False, repr=False)
+
+    def with_seed(self, seed: int) -> "TinkerTokenCompleter":
+        return TinkerTokenCompleter(
+            sampling_client=self.sampling_client,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            context_window=self.context_window,
+            seed=seed,
+        )
 
     async def __call__(
         self,
@@ -135,6 +147,11 @@ class TinkerTokenCompleter(TokenCompleter):
                     f"({self.context_window}). No room for generation."
                 )
 
+        turn_seed: int | None = None
+        if self.seed is not None:
+            turn_seed = derive_seed(self.seed, self._turn)
+            self._turn += 1
+
         # Sample from the model
         sample_result = await self.sampling_client.sample_async(
             prompt=model_input,
@@ -143,6 +160,7 @@ class TinkerTokenCompleter(TokenCompleter):
                 stop=stop,
                 max_tokens=max_tokens,
                 temperature=self.temperature,
+                seed=turn_seed,
             ),
         )
 

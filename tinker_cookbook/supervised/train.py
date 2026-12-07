@@ -13,6 +13,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import chz
 import tinker
@@ -32,6 +33,7 @@ from tinker_cookbook.supervised.nll_evaluator import NLLEvaluator
 from tinker_cookbook.supervised.types import SupervisedDatasetBuilder
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log, trace
+from tinker_cookbook.utils.determinism import seed_everything
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.lr_scheduling import LRSchedule, compute_schedule_lr_multiplier
 from tinker_cookbook.utils.misc_utils import iteration_dir
@@ -123,6 +125,10 @@ class Config:
 
     # Model parameters
     lora_rank: int = 32
+
+    # Determinism / reproducibility
+    seed: int | None = None
+    deterministic: bool = False
 
     # Infrastructure parameters
     base_url: str | None = None
@@ -287,6 +293,11 @@ async def main(config: Config):
         config (Config): Fully populated training configuration.
             See :class:`Config` for fields and usage example.
     """
+    if config.deterministic and config.seed is None:
+        raise ConfigurationError("deterministic=True requires an explicit seed")
+    if config.seed is not None:
+        seed_everything(config.seed)
+
     resume_info = checkpoint_utils.get_last_checkpoint(config.log_path)
     if resume_info:
         start_epoch = resume_info.epoch or 0
@@ -350,10 +361,14 @@ async def main(config: Config):
         )
         logger.info(f"Loaded weights from {config.load_checkpoint_path}")
     else:
+        lora_kwargs: dict[str, Any] = {}
+        if config.seed is not None and config.lora_rank > 0:
+            lora_kwargs["seed"] = config.seed
         training_client = await service_client.create_lora_training_client_async(
             base_model=config.model_name,
             rank=config.lora_rank,
             user_metadata=user_metadata,
+            **lora_kwargs,
         )
 
     checkpoint_mgr = checkpoint_utils.CheckpointManager(
