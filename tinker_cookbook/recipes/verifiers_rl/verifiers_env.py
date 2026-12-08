@@ -10,6 +10,7 @@ those into a ``TrajectoryGroup``.
 from __future__ import annotations
 
 import logging
+import random
 from collections.abc import Sequence
 from contextvars import ContextVar
 
@@ -18,6 +19,7 @@ import tinker
 import verifiers.v1 as vf
 
 from tinker_cookbook.completers import TokensWithLogprobs
+from tinker_cookbook.utils.determinism import derive_seed
 from tinker_cookbook.rl.types import (
     EnvGroupBuilder,
     Metrics,
@@ -258,6 +260,7 @@ class VerifiersRLDatasetBuilder(RLDatasetBuilder):
     groups_per_batch: int = 32
     dataset_n: int = -1
     dataset_seed: int | None = None
+    num_epochs: int = 1
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         vf_env = get_vf_env()
@@ -269,9 +272,19 @@ class VerifiersRLDatasetBuilder(RLDatasetBuilder):
             taskset = taskset.take(self.dataset_n)
         elif taskset.INFINITE:
             raise ValueError(f"taskset {self.vf_env_id!r} is infinite; bound it with dataset_n")
-        if self.dataset_seed is not None:
-            taskset = taskset.shuffle(self.dataset_seed)
-        tasks = list(taskset)
+        if self.num_epochs < 1:
+            raise ValueError(f"num_epochs must be >= 1, got {self.num_epochs}")
+        # Materialize the base taskset once so single-pass / I/O-backed tasksets
+        # are not re-read or mutated across epochs.
+        base_tasks = list(taskset)
+        tasks: list[vf.Task] = []
+        for epoch in range(self.num_epochs):
+            epoch_tasks = list(base_tasks)
+            if self.dataset_seed is not None:
+                random.Random(derive_seed(self.dataset_seed, "verifiers_epoch", epoch)).shuffle(
+                    epoch_tasks
+                )
+            tasks.extend(epoch_tasks)
         return VerifiersRLDataset(tasks, vf_env, self.groups_per_batch), None
 
 
