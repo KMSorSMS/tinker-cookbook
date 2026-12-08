@@ -44,13 +44,19 @@ class TestVerifiersEnvGroupBuilderPickle:
         task = vf.Task(vf.TaskData.model_validate({"idx": 7, "name": "arithmetic"}))
         builder = VerifiersEnvGroupBuilder(vf_env=MagicMock(), task=task)
         payload = pickle.dumps(builder)
+        tagged_builder = VerifiersEnvGroupBuilder(
+            vf_env=MagicMock(), task=task, tag_by_task_name=True
+        )
+        tagged_payload = pickle.dumps(tagged_builder)
 
         context_env = MagicMock()
         set_vf_env(context_env)
         try:
             restored = pickle.loads(payload)
+            restored_tagged = pickle.loads(tagged_payload)
         finally:
             set_vf_env(None)  # type: ignore[arg-type]
         assert restored.vf_env is context_env
         assert restored.task.data.idx == 7
-        assert restored.logging_tags() == ["arithmetic"]
+        assert restored.logging_tags() == []
+        assert restored_tagged.logging_tags() == ["arithmetic"]
