@@ -364,6 +364,7 @@ async def train_step(
     num_substeps: int,
     loss_fn: LossFnType,
     loss_fn_config: dict[str, Any] | None = None,
+    grad_clip_norm: float = 0.0,
     metrics: dict[str, Any] | None = None,
     *,
     training_entropies_out: list[torch.Tensor] | None = None,
@@ -409,7 +410,13 @@ async def train_step(
         return []
     batches = split_list(data_D, min(num_substeps, len(data_D)))
 
-    adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
+    adam_params = tinker.AdamParams(
+        learning_rate=learning_rate,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        grad_clip_norm=grad_clip_norm,
+    )
     training_logprobs_D: list[torch.Tensor] = []
     collected_entropies: list[torch.Tensor] = []
     all_have_entropies = True
@@ -598,6 +605,8 @@ class Config:
     # Number of optimizer steps per training iteration.
     # Useful for very large batch sizes.
     num_substeps: int = 1
+    # Global L2 gradient clip norm forwarded to AdamParams (0.0 = unclipped).
+    grad_clip_norm: float = 0.0
     # LoRA rank for the training adapter.
     lora_rank: int = 32
 
@@ -1786,7 +1795,11 @@ async def do_train_step_streaming_and_get_sampling_client(
 
         # Enqueue optim_step before awaiting results (so they land on same clock cycle)
         adam_params = tinker.AdamParams(
-            learning_rate=config.learning_rate, beta1=0.9, beta2=0.95, eps=1e-8
+            learning_rate=config.learning_rate,
+            beta1=0.9,
+            beta2=0.95,
+            eps=1e-8,
+            grad_clip_norm=config.grad_clip_norm,
         )
         async with trace.scope_span(f"train/optim_substep_{i_substep}_enqueue"):
             optim_future = await training_client.optim_step_async(adam_params)
@@ -1932,6 +1945,7 @@ async def do_train_step_and_get_sampling_client(
         num_substeps=config.num_substeps,
         loss_fn=config.loss_fn,
         loss_fn_config=config.effective_loss_fn_config(),
+        grad_clip_norm=config.grad_clip_norm,
         metrics=metrics,
         training_entropies_out=training_entropies_D,
     )

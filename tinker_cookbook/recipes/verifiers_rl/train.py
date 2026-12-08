@@ -58,6 +58,7 @@ class CLIConfig:
     groups_per_batch: int = 32
     num_substeps: int = 1
     learning_rate: float = 1e-5
+    grad_clip_norm: float = 0.0
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: str | None = None  # optional JSON dict forwarded to train.Config.loss_fn_config
     remove_constant_reward_groups: bool = False
@@ -128,6 +129,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
 
     config = train.Config(
         learning_rate=cli_config.learning_rate,
+        grad_clip_norm=cli_config.grad_clip_norm,
         dataset_builder=dataset_builder,
         model_name=cli_config.model_name,
         tokenizer_path=cli_config.tokenizer_path,
