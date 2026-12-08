@@ -25,11 +25,55 @@ from tinker_cookbook.rl.rollouts import (
     do_group_rollout_and_filter_constant_reward,
     get_rollout_executor,
 )
-from tinker_cookbook.rl.types import EnvGroupBuilder, RLDataset, TrajectoryGroup
+from tinker_cookbook.rl.types import (
+    PARSE_ERROR_MASKED_METRIC_KEY,
+    STOP_METRIC_PREFIX,
+    EnvGroupBuilder,
+    RLDataset,
+    TrajectoryGroup,
+)
 from tinker_cookbook.utils import logtree
 from tinker_cookbook.utils.misc_utils import all_same, dict_mean
 
 logger = logging.getLogger(__name__)
+
+_EPISODE_RATE_KEYS: frozenset[str] = frozenset(
+    {
+        "rollout_failed",
+        "zero_reward_on_limit",
+        "num_truncations_max_turn_tokens",
+    }
+)
+_TURN_RATE_KEYS: frozenset[str] = frozenset({PARSE_ERROR_MASKED_METRIC_KEY})
+_TRUNCATION_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        "length",
+        "max_tokens",
+        "max_sampled_tokens",
+    }
+)
+_TRUNCATION_METRIC_KEYS: frozenset[str] = frozenset(
+    {
+        "stop/length",
+        "stop/max_tokens",
+        "stop/max_sampled_tokens",
+        "num_truncations_max_turn_tokens",
+    }
+)
+
+
+def _has_repeated_ngram(tokens: list[int], n: int = 8, min_repeats: int = 4) -> bool:
+    """Return True if any contiguous ``n``-gram occurs at least ``min_repeats`` times."""
+    if len(tokens) < n:
+        return False
+    counts: dict[tuple[int, ...], int] = {}
+    for i in range(len(tokens) - n + 1):
+        gram = tuple(tokens[i : i + n])
+        c = counts.get(gram, 0) + 1
+        if c >= min_repeats:
+            return True
+        counts[gram] = c
+    return False
 
 
 def _compute_by_group_metrics(trajectory_groups_P: list[TrajectoryGroup], good_thresh: float = 0.5):
@@ -39,21 +83,39 @@ def _compute_by_group_metrics(trajectory_groups_P: list[TrajectoryGroup], good_t
             "by_group/frac_mixed": 0.0,
             "by_group/frac_all_good": 0.0,
             "by_group/frac_all_bad": 0.0,
+            "by_group/reward_std_mean": 0.0,
+            "by_group/unique_response_frac": 0.0,
         }
     n_mixed = n_good = n_bad = 0
+    group_reward_stds: list[float] = []
+    group_unique_fracs: list[float] = []
     for tg in trajectory_groups_P:
         grp_rewards = tg.get_total_rewards()
+        if grp_rewards:
+            group_reward_stds.append(float(np.std(grp_rewards)))
         if all_same(grp_rewards):
-            if grp_rewards[0] >= good_thresh:
+            if grp_rewards and grp_rewards[0] >= good_thresh:
                 n_good += 1
             else:
                 n_bad += 1
         else:
             n_mixed += 1
+
+        if tg.trajectories_G:
+            unique_responses = {
+                tuple(tuple(transition.ac.tokens) for transition in traj.transitions)
+                for traj in tg.trajectories_G
+            }
+            group_unique_fracs.append(len(unique_responses) / len(tg.trajectories_G))
+
     return {
         "by_group/frac_mixed": n_mixed / n_groups,
         "by_group/frac_all_good": n_good / n_groups,
         "by_group/frac_all_bad": n_bad / n_groups,
+        "by_group/reward_std_mean": float(np.mean(group_reward_stds)) if group_reward_stds else 0.0,
+        "by_group/unique_response_frac": (
+            float(np.mean(group_unique_fracs)) if group_unique_fracs else 0.0
+        ),
     }
 
 
@@ -105,13 +167,16 @@ def _compute_trajectory_metrics(trajectory_groups_P: list[TrajectoryGroup]) -> d
     ob_tokens_by_turn = [
         transition.ob.length for traj in flat_trajs_PG for transition in traj.transitions
     ]
+    ac_tokens_by_episode = [
+        sum(len(transition.ac.tokens) for transition in traj.transitions) for traj in flat_trajs_PG
+    ]
     turns_by_trajectory = [len(traj.transitions) for traj in flat_trajs_PG]
     total_turns = sum(turns_by_trajectory)
     total_episodes = len(flat_trajs_PG)
     total_ac_tokens = sum(ac_tokens_by_turn)
     total_ob_tokens = sum(ob_tokens_by_turn)
-    # Compute metrics
-    metrics = {
+    # Compute base counts and averages
+    metrics: dict[str, float] = {
         "ac_tokens_per_turn": total_ac_tokens / total_turns if total_turns > 0 else 0.0,
         "ob_tokens_per_turn": total_ob_tokens / total_turns if total_turns > 0 else 0.0,
         "turns_per_episode": total_turns / total_episodes if total_episodes > 0 else 0.0,
@@ -119,21 +184,138 @@ def _compute_trajectory_metrics(trajectory_groups_P: list[TrajectoryGroup]) -> d
         "total_turns": total_turns,
         "total_ac_tokens": total_ac_tokens,
         "total_ob_tokens": total_ob_tokens,
+        "loss_mask_ratio": total_ac_tokens / max(total_ac_tokens + total_ob_tokens, 1),
     }
+
+    # Episode action length quantiles
+    if ac_tokens_by_episode:
+        ac_arr = np.asarray(ac_tokens_by_episode, dtype=np.float64)
+        metrics["ac_tokens/mean"] = float(np.mean(ac_arr))
+        metrics["ac_tokens/p50"] = float(np.percentile(ac_arr, 50))
+        metrics["ac_tokens/p90"] = float(np.percentile(ac_arr, 90))
+        metrics["ac_tokens/p99"] = float(np.percentile(ac_arr, 99))
+        metrics["ac_tokens/max"] = float(np.max(ac_arr))
+        metrics["ac_tokens/min"] = float(np.min(ac_arr))
+    else:
+        metrics["ac_tokens/mean"] = 0.0
+        metrics["ac_tokens/p50"] = 0.0
+        metrics["ac_tokens/p90"] = 0.0
+        metrics["ac_tokens/p99"] = 0.0
+        metrics["ac_tokens/max"] = 0.0
+        metrics["ac_tokens/min"] = 0.0
+
+    # Turn quantiles
+    if turns_by_trajectory:
+        turns_arr = np.asarray(turns_by_trajectory, dtype=np.float64)
+        metrics["turns/p90"] = float(np.percentile(turns_arr, 90))
+        metrics["turns/max"] = float(np.max(turns_arr))
+    else:
+        metrics["turns/p90"] = 0.0
+        metrics["turns/max"] = 0.0
+
+    # Reward distribution stats + Dr. GRPO correct vs wrong length split
     all_rewards = [reward for tg in trajectory_groups_P for reward in tg.get_total_rewards()]
-    metrics["reward/total"] = np.mean(all_rewards).item() if all_rewards else 0.0
-    # Per-transition metrics
+    if all_rewards:
+        rew_arr = np.asarray(all_rewards, dtype=np.float64)
+        metrics["reward/total"] = float(np.mean(rew_arr))
+        metrics["reward/std"] = float(np.std(rew_arr))
+        metrics["reward/min"] = float(np.min(rew_arr))
+        metrics["reward/p50"] = float(np.median(rew_arr))
+        metrics["reward/max"] = float(np.max(rew_arr))
+    else:
+        metrics["reward/total"] = 0.0
+        metrics["reward/std"] = 0.0
+        metrics["reward/min"] = 0.0
+        metrics["reward/p50"] = 0.0
+        metrics["reward/max"] = 0.0
+
+    good_thresh = 0.5
+    correct_lens = [
+        ac_len for ac_len, rew in zip(ac_tokens_by_episode, all_rewards) if rew >= good_thresh
+    ]
+    wrong_lens = [
+        ac_len for ac_len, rew in zip(ac_tokens_by_episode, all_rewards) if rew < good_thresh
+    ]
+    if correct_lens:
+        metrics["ac_tokens_correct_mean"] = float(np.mean(correct_lens))
+    if wrong_lens:
+        metrics["ac_tokens_wrong_mean"] = float(np.mean(wrong_lens))
+    if correct_lens and wrong_lens and metrics["ac_tokens_correct_mean"] > 0.0:
+        metrics["len_wrong_over_correct"] = (
+            metrics["ac_tokens_wrong_mean"] / metrics["ac_tokens_correct_mean"]
+        )
+
+    # Multi-turn / Agent health: 8-gram repetition and consecutive idle turns
+    n_repeat_8gram = 0
+    total_consec_pairs = 0
+    idle_pairs = 0
+    for traj in flat_trajs_PG:
+        ep_action_tokens = [tok for transition in traj.transitions for tok in transition.ac.tokens]
+        if _has_repeated_ngram(ep_action_tokens, n=8, min_repeats=4):
+            n_repeat_8gram += 1
+        for j in range(len(traj.transitions) - 1):
+            total_consec_pairs += 1
+            if traj.transitions[j].ac.tokens == traj.transitions[j + 1].ac.tokens:
+                idle_pairs += 1
+    metrics["repeat_8gram_frac"] = n_repeat_8gram / total_episodes if total_episodes > 0 else 0.0
+    metrics["idle_turn_frac"] = idle_pairs / total_consec_pairs if total_consec_pairs > 0 else 0.0
+
+    # Per-transition and per-trajectory metrics.
+    # Sparse one-hot event keys (stop/*, rollout_failed, zero_reward_on_limit,
+    # num_truncations_max_turn_tokens, parse_error_masked) are divided by the true
+    # total_episodes / total_turns denominator rather than dict_mean's present-only count.
     transition_metrics = [
         transition.metrics
         for tg in trajectory_groups_P
         for traj in tg.trajectories_G
         for transition in traj.transitions
     ]
-    traj_metrics = [metrics for tg in trajectory_groups_P for metrics in tg.metrics_G]
-    metrics.update(dict_mean(transition_metrics + traj_metrics))
-    # combine traj_metrics and transition_metrics in case there's some key
-    # (like format error) that appears in the per-step metrics for some envs
-    # but the compute_group_rewards metric for other envs.
+    traj_metrics = [m for tg in trajectory_groups_P for m in tg.metrics_G]
+
+    sparse_episode_sums: dict[str, float] = {}
+    sparse_turn_sums: dict[str, float] = {}
+    continuous_dicts: list[dict[str, float | int]] = []
+    for d in transition_metrics + traj_metrics:
+        if not d:
+            continue
+        cont_d: dict[str, float | int] = {}
+        for k, v in d.items():
+            if k.startswith(STOP_METRIC_PREFIX) or k in _EPISODE_RATE_KEYS:
+                sparse_episode_sums[k] = sparse_episode_sums.get(k, 0.0) + float(v)
+            elif k in _TURN_RATE_KEYS:
+                sparse_turn_sums[k] = sparse_turn_sums.get(k, 0.0) + float(v)
+            else:
+                cont_d[k] = v
+        if cont_d:
+            continuous_dicts.append(cont_d)
+
+    metrics.update(dict_mean(continuous_dicts))
+    for k, total_val in sparse_episode_sums.items():
+        metrics[k] = total_val / total_episodes if total_episodes > 0 else 0.0
+    for k, total_val in sparse_turn_sums.items():
+        metrics[k] = total_val / total_turns if total_turns > 0 else 0.0
+
+    # Emit frac_truncated cleanly when stop/truncation signals are present
+    has_stop_or_trunc_signal = False
+    n_truncated = 0
+    for idx, traj in enumerate(flat_trajs_PG):
+        ep_m = traj_metrics[idx] if idx < len(traj_metrics) else {}
+        ep_dicts = [t.metrics for t in traj.transitions] + ([ep_m] if ep_m else [])
+        if traj.stop_reason is not None or any(
+            k.startswith(STOP_METRIC_PREFIX) or k == "num_truncations_max_turn_tokens"
+            for d in ep_dicts
+            for k in d
+        ):
+            has_stop_or_trunc_signal = True
+        is_trunc = traj.stop_reason in _TRUNCATION_STOP_REASONS or any(
+            float(d[k]) > 0.0 for d in ep_dicts for k in _TRUNCATION_METRIC_KEYS if k in d
+        )
+        if is_trunc:
+            n_truncated += 1
+    if has_stop_or_trunc_signal:
+        metrics["frac_truncated"] = n_truncated / total_episodes if total_episodes > 0 else 0.0
+
+    # Group-level metrics
     metrics.update(_compute_by_group_metrics(trajectory_groups_P))
     return metrics
 

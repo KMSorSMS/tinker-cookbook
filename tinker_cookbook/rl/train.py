@@ -33,11 +33,17 @@ from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.rl.data_processing import (
     assemble_training_data,
     compute_advantages,
-    remove_constant_reward_groups,
+    remove_constant_reward_groups,  # noqa: F401
+    remove_constant_reward_groups_with_builders,
 )
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator, compute_trajectory_metrics
 from tinker_cookbook.rl.metrics import (
+    aggregate_fwd_bwd_metrics,
+    aggregate_optim_metrics,
+    compute_batch_prompt_hash,
+    compute_batch_token_metrics,
     compute_kl_sample_train,
+    compute_perf_metrics,
     compute_post_kl,
     compute_sampling_client_metrics,
     incorporate_kl_penalty,
@@ -71,7 +77,7 @@ from tinker_cookbook.rl.types import (
 )
 from tinker_cookbook.tokenizer_utils import Tokenizer, get_tokenizer
 from tinker_cookbook.utils import logtree, ml_log, trace
-from tinker_cookbook.utils.determinism import derive_seed, seed_everything
+from tinker_cookbook.utils.determinism import derive_seed, seed_everything, write_run_fingerprint
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.misc_utils import iteration_dir, safezip, split_list
 
@@ -281,6 +287,42 @@ def _training_logprobs_from_fwd_bwd(
     return [output["logprobs"].to_torch() for output in fwd_bwd_result.loss_fn_outputs]
 
 
+def _training_entropies_from_fwd_bwd(
+    fwd_bwd_result: tinker.ForwardBackwardOutput,
+) -> list[torch.Tensor] | None:
+    outputs = fwd_bwd_result.loss_fn_outputs
+    if not outputs or not all("entropy" in output for output in outputs):
+        return None
+    return [output["entropy"].to_torch() for output in outputs]
+
+
+def _count_action_tokens(data_D: Sequence[tinker.Datum]) -> int:
+    return sum(int((datum.loss_fn_inputs["mask"].to_torch() > 0).sum().item()) for datum in data_D)
+
+
+def _aggregate_streaming_kl_base_metrics(
+    entries: Sequence[tuple[dict[str, float], int]],
+) -> dict[str, float]:
+    """Aggregate minibatch ``kl_policy_base*`` metrics weighted by action token counts."""
+    if not entries:
+        return {}
+    out: dict[str, float] = {}
+    for key in ("kl_policy_base", "kl_policy_base_k2", "kl_policy_base_k3"):
+        present = [(d[key], w) for d, w in entries if key in d]
+        if not present:
+            continue
+        total_w = sum(w for _, w in present)
+        if total_w > 0:
+            out[key] = sum(v * w for v, w in present) / total_w
+        else:
+            out[key] = sum(v for v, _ in present) / len(present)
+    if "kl_policy_base_k3" in out and "kl_policy_base_k2" in out:
+        out["kl_policy_base_k3_over_k2"] = out["kl_policy_base_k3"] / (
+            out["kl_policy_base_k2"] + 1e-8
+        )
+    return out
+
+
 @trace.scope
 async def train_step(
     data_D: list[tinker.Datum],
@@ -290,6 +332,8 @@ async def train_step(
     loss_fn: LossFnType,
     loss_fn_config: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    *,
+    training_entropies_out: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     """Train the model on collected trajectories.
 
@@ -310,22 +354,16 @@ async def train_step(
             ``"importance_sampling"``, ``"ppo"``).
         loss_fn_config (dict[str, Any] | None): Extra configuration passed
             to the loss function. Defaults to None.
-        metrics (dict[str, Any] | None): If provided, optimizer metrics from
-            the final optim_step are merged into this dict in-place.
+        metrics (dict[str, Any] | None): If provided, aggregated forward-backward
+            and optimizer metrics across all substeps are merged into this dict
+            in-place.
+        training_entropies_out (list[torch.Tensor] | None): Optional output list
+            populated with per-datum training entropies when every substep
+            returns ``"entropy"`` in ``loss_fn_outputs``.
 
     Returns:
         list[torch.Tensor]: Per-datum training log-probabilities returned by
         the forward pass, one tensor per datum in data_D.
-
-    Example::
-
-        logprobs = await train_step(
-            data_D=data,
-            training_client=client,
-            learning_rate=1e-5,
-            num_substeps=2,
-            loss_fn="importance_sampling",
-        )
     """
     if not data_D:
         # Every rollout in this step produced zero sampled tokens, e.g. the whole
@@ -340,7 +378,11 @@ async def train_step(
 
     adam_params = tinker.AdamParams(learning_rate=learning_rate, beta1=0.9, beta2=0.95, eps=1e-8)
     training_logprobs_D: list[torch.Tensor] = []
-    optim_result: tinker.OptimStepResponse | None = None
+    collected_entropies: list[torch.Tensor] = []
+    all_have_entropies = True
+    fwd_bwd_results: list[tinker.ForwardBackwardOutput] = []
+    action_tokens_per_batch: list[int] = [_count_action_tokens(b) for b in batches]
+    optim_metrics_list: list[dict[str, float] | None] = []
 
     # Enqueue first batch
     fwd_bwd_future = await training_client.forward_backward_async(
@@ -362,15 +404,31 @@ async def train_step(
             next_optim_future = None
         # Consume current results
         fwd_bwd_result = await fwd_bwd_future.result_async()
+        fwd_bwd_results.append(fwd_bwd_result)
         training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
+        batch_entropies = _training_entropies_from_fwd_bwd(fwd_bwd_result)
+        if batch_entropies is None:
+            all_have_entropies = False
+        elif all_have_entropies:
+            collected_entropies.extend(batch_entropies)
         optim_result = await optim_future.result_async()
+        optim_metrics_list.append(optim_result.metrics)
         # Move to next iteration
         if next_fwd_bwd_future is not None and next_optim_future is not None:
             fwd_bwd_future = next_fwd_bwd_future
             optim_future = next_optim_future
 
-    if metrics is not None and optim_result is not None and optim_result.metrics:
-        metrics.update(optim_result.metrics)
+    if training_entropies_out is not None and all_have_entropies and collected_entropies:
+        training_entropies_out.extend(collected_entropies)
+
+    if metrics is not None:
+        metrics.update(
+            aggregate_fwd_bwd_metrics(
+                fwd_bwd_results,
+                action_tokens_per_call=action_tokens_per_batch,
+            )
+        )
+        metrics.update(aggregate_optim_metrics(optim_metrics_list))
 
     return training_logprobs_D
 
@@ -870,6 +928,7 @@ async def do_sync_training_with_stream_minibatch(
         if error_counter is not None:
             metrics.update(error_counter.get_metrics())
         metrics.update(window.get_timing_metrics())
+        metrics.update(compute_perf_metrics(metrics))
         window.save_timing(i_batch, store=ml_logger.store)
         if (
             config.span_chart_every > 0
@@ -1262,6 +1321,7 @@ async def do_async_training(
             if error_counter is not None:
                 metrics.update(error_counter.get_metrics())
             metrics.update(window.get_timing_metrics())
+            metrics.update(compute_perf_metrics(metrics))
             window.save_timing(i_batch, store=ml_logger.store)
             if config.span_chart_every > 0 and i_batch % config.span_chart_every == 0:
                 iter_dir = iteration_dir(config.log_path, i_batch)
@@ -1426,36 +1486,28 @@ async def compute_full_batch_metrics_and_get_sampling_client(
     data_D: list[tinker.Datum],
     training_logprobs_D: list[torch.Tensor],
     do_compute_post_kl: bool,
+    *,
+    training_entropies_D: list[torch.Tensor] | None = None,
+    loss_fn: LossFnType | None = None,
+    loss_fn_config: dict[str, Any] | None = None,
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     """Compute end-of-iteration metrics and return a fresh sampling client.
 
     Calculates KL divergence between the sampling and training log-probs,
     saves a checkpoint (if due), and optionally computes post-update KL
     metrics using the newly checkpointed weights.
-
-    Args:
-        training_client (tinker.TrainingClient): Client connected to the
-            Tinker training service.
-        checkpoint_mgr (checkpoint_utils.CheckpointManager): Manager that
-            handles periodic checkpoint saves.
-        i_batch (int): Current training iteration index (used for checkpoint
-            naming).
-        data_D (list[tinker.Datum]): Training data from the current iteration.
-        training_logprobs_D (list[torch.Tensor]): Per-datum log-probabilities
-            returned by the training forward pass.
-        do_compute_post_kl (bool): Whether to compute post-update KL metrics
-            against the new sampling client (adds an extra sampling call).
-
-    Returns:
-        tuple[tinker.SamplingClient, dict[str, Any]]: A sampling client
-        loaded with post-update weights, and a dict of KL / checkpoint
-        metrics.
     """
     metrics = {}
 
-    # Compute KL metrics
+    # Compute KL and policy-dynamics diagnostics
     async with trace.scope_span("compute_kl_sample_train"):
-        kl_sample_train_metrics = compute_kl_sample_train(data_D, training_logprobs_D)
+        kl_sample_train_metrics = compute_kl_sample_train(
+            data_D,
+            training_logprobs_D,
+            training_entropies_D=training_entropies_D,
+            loss_fn=loss_fn,
+            loss_fn_config=loss_fn_config,
+        )
         metrics.update(kl_sample_train_metrics)
 
     # Get a sampling client using the new weights
@@ -1530,14 +1582,21 @@ async def do_train_step_streaming_and_get_sampling_client(
     metrics = {}
 
     # Run multiple optimizer substeps per training iteration
-    all_data_D = []
-    all_training_logprobs_D = []
-    all_wrapped_trajectory_groups = []
+    all_data_D: list[tinker.Datum] = []
+    all_training_logprobs_D: list[torch.Tensor] = []
+    all_training_entropies_D: list[torch.Tensor] = []
+    all_have_entropies = True
+    all_fwd_bwd_results: list[tinker.ForwardBackwardOutput] = []
+    all_fwd_bwd_action_tokens: list[int] = []
+    all_optim_metrics: list[dict[str, float] | None] = []
+    kl_base_weighted_entries: list[tuple[dict[str, float], int]] = []
+    all_wrapped_trajectory_groups: list[WrappedTrajectoryGroup] = []
     for i_substep in range(config.num_substeps):
         # Run multiple minibatches per substep
         # Once we have enough trajectories for a minibatch, train on them
         wrapped_trajectory_groups = []
         forward_backward_futures: list[tinker.APIFuture[tinker.ForwardBackwardOutput]] = []
+        substep_mb_action_tokens: list[int] = []
         i_minibatch = 0
         while i_minibatch < config.stream_minibatch_config.num_minibatches:
             wrapped_trajectory_group = await trajectory_groups_queue.get()
@@ -1570,7 +1629,14 @@ async def do_train_step_streaming_and_get_sampling_client(
                 kl_penalty_coef=config.kl_penalty_coef,
                 kl_discount_factor=config.kl_discount_factor,
             )
-            metrics.update(prepare_minibatch_metrics)
+            mb_action_tokens = _count_action_tokens(data_D)
+            kl_base_mb = {
+                k: float(v)
+                for k, v in prepare_minibatch_metrics.items()
+                if k.startswith("kl_policy_base")
+            }
+            if kl_base_mb:
+                kl_base_weighted_entries.append((kl_base_mb, mb_action_tokens))
 
             # Enqueue forward-backward (we'll await results after all minibatches are enqueued)
             async with trace.scope_span(
@@ -1583,6 +1649,7 @@ async def do_train_step_streaming_and_get_sampling_client(
                         loss_fn_config=config.loss_fn_config,
                     )
                 )
+            substep_mb_action_tokens.append(mb_action_tokens)
             all_data_D.extend(data_D)
             all_wrapped_trajectory_groups.extend(wrapped_trajectory_groups)
             i_minibatch += 1
@@ -1596,25 +1663,47 @@ async def do_train_step_streaming_and_get_sampling_client(
             optim_future = await training_client.optim_step_async(adam_params)
 
         # Now consume all forward-backward results
-        for i_mb, fwd_bwd_future in enumerate(forward_backward_futures):
+        for i_mb, (fwd_bwd_future, mb_ac_toks) in enumerate(
+            safezip(forward_backward_futures, substep_mb_action_tokens)
+        ):
             async with trace.scope_span(f"train/fwd_bwd_substep_{i_substep}_mb_{i_mb}_consume"):
                 fwd_bwd_result = await fwd_bwd_future.result_async()
+                all_fwd_bwd_results.append(fwd_bwd_result)
+                all_fwd_bwd_action_tokens.append(mb_ac_toks)
                 all_training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
+                mb_entropies = _training_entropies_from_fwd_bwd(fwd_bwd_result)
+                if mb_entropies is None:
+                    all_have_entropies = False
+                elif all_have_entropies:
+                    all_training_entropies_D.extend(mb_entropies)
 
         async with trace.scope_span(f"train/optim_substep_{i_substep}_consume"):
             optim_result = await optim_future.result_async()
-
-        if optim_result.metrics:
-            metrics.update(optim_result.metrics)
+        all_optim_metrics.append(optim_result.metrics)
 
     # Aggregate metrics across the entire batch
+    metrics.update(_aggregate_streaming_kl_base_metrics(kl_base_weighted_entries))
+    metrics.update(
+        aggregate_fwd_bwd_metrics(
+            all_fwd_bwd_results,
+            action_tokens_per_call=all_fwd_bwd_action_tokens,
+        )
+    )
+    metrics.update(aggregate_optim_metrics(all_optim_metrics))
+    metrics.update(compute_batch_token_metrics(all_data_D))
+    all_trajectory_groups = [g.trajectory_group for g in all_wrapped_trajectory_groups]
+    metrics["repro/batch_prompt_hash"] = compute_batch_prompt_hash(all_trajectory_groups)
     metrics.update(compute_sampling_client_metrics(all_wrapped_trajectory_groups))
     metrics.update(
         compute_trajectory_metrics(
-            [g.trajectory_group for g in all_wrapped_trajectory_groups],
+            all_trajectory_groups,
             [g.env_group_builder.logging_tags() for g in all_wrapped_trajectory_groups],
         )
     )
+    if "env/all/by_group/unique_response_frac" in metrics:
+        metrics["repro/group_unique_response_frac"] = metrics[
+            "env/all/by_group/unique_response_frac"
+        ]
     (
         sampling_client,
         full_batch_metrics,
@@ -1626,6 +1715,11 @@ async def do_train_step_streaming_and_get_sampling_client(
         all_data_D,
         all_training_logprobs_D,
         config.compute_post_kl,
+        training_entropies_D=(
+            all_training_entropies_D if all_have_entropies and all_training_entropies_D else None
+        ),
+        loss_fn=config.loss_fn,
+        loss_fn_config=config.loss_fn_config,
     )
     metrics.update(full_batch_metrics)
     return sampling_client, metrics, all_wrapped_trajectory_groups
@@ -1668,7 +1762,7 @@ async def do_train_step_and_get_sampling_client(
     """
     trace.update_scope_context({"step": i_batch})
 
-    metrics = {}
+    metrics: dict[str, Any] = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
         env_group_builders_P,
         trajectory_groups_P,
@@ -1678,7 +1772,14 @@ async def do_train_step_and_get_sampling_client(
         kl_discount_factor=config.kl_discount_factor,
     )
     metrics.update(prepare_minibatch_metrics)
+    metrics.update(compute_batch_token_metrics(data_D))
+    metrics["repro/batch_prompt_hash"] = compute_batch_prompt_hash(trajectory_groups_P)
+    if "env/all/by_group/unique_response_frac" in metrics:
+        metrics["repro/group_unique_response_frac"] = metrics[
+            "env/all/by_group/unique_response_frac"
+        ]
 
+    training_entropies_D: list[torch.Tensor] = []
     training_logprobs_D = await train_step(
         data_D=data_D,
         training_client=training_client,
@@ -1687,6 +1788,7 @@ async def do_train_step_and_get_sampling_client(
         loss_fn=config.loss_fn,
         loss_fn_config=config.loss_fn_config,
         metrics=metrics,
+        training_entropies_out=training_entropies_D,
     )
 
     sampling_client, full_batch_metrics = await compute_full_batch_metrics_and_get_sampling_client(
@@ -1697,6 +1799,9 @@ async def do_train_step_and_get_sampling_client(
         data_D,
         training_logprobs_D,
         config.compute_post_kl,
+        training_entropies_D=(training_entropies_D or None),
+        loss_fn=config.loss_fn,
+        loss_fn_config=config.loss_fn_config,
     )
     metrics.update(full_batch_metrics)
 
@@ -1773,6 +1878,31 @@ async def do_sync_training(
 
             # Initialize logtree trace for this iteration if logging is enabled
             iter_dir = iteration_dir(config.log_path, i_batch)
+            group_sampling_times: list[float] = []
+
+            async def _timed_group_rollout(
+                builder: EnvGroupBuilder, group_idx: int
+            ) -> TrajectoryGroup | None:
+                t0 = time.perf_counter()
+                try:
+                    return await do_group_rollout_and_filter_constant_reward(
+                        sampling_client,
+                        builder,
+                        max_tokens=config.max_tokens,
+                        temperature=config.temperature,
+                        do_remove_constant_reward_groups=False,
+                        enable_logging=group_idx < config.num_groups_to_log,
+                        strategy=strategy,
+                        termination=config.effective_termination(),
+                        rollout_seed=(
+                            derive_seed(config.seed, i_batch, group_idx)
+                            if config.seed is not None
+                            else None
+                        ),
+                    )
+                finally:
+                    group_sampling_times.append(time.perf_counter() - t0)
+
             async with trace.scope_span("sampling"):
                 with _get_logtree_scope(
                     output_dir=iter_dir,
@@ -1786,25 +1916,20 @@ async def do_sync_training(
                     # constant reward groups after all rollouts are collected (below)
                     results_P = await gather_with_progress(
                         (
-                            do_group_rollout_and_filter_constant_reward(
-                                sampling_client,
-                                builder,
-                                max_tokens=config.max_tokens,
-                                temperature=config.temperature,
-                                do_remove_constant_reward_groups=False,
-                                enable_logging=i < config.num_groups_to_log,
-                                strategy=strategy,
-                                termination=config.effective_termination(),
-                                rollout_seed=(
-                                    derive_seed(config.seed, i_batch, i)
-                                    if config.seed is not None
-                                    else None
-                                ),
-                            )
+                            _timed_group_rollout(builder, i)
                             for i, builder in enumerate(env_group_builders_P)
                         ),
                         desc=f"Sampling batch {i_batch}",
                     )
+            if group_sampling_times:
+                t_max = max(group_sampling_times)
+                t_min = min(group_sampling_times)
+                t_mean = sum(group_sampling_times) / len(group_sampling_times)
+                metrics["time/sampling_time_max"] = t_max
+                metrics["time/sampling_time_min"] = t_min
+                metrics["time/sampling_time_mean"] = t_mean
+                if t_mean > 0.0:
+                    metrics["time/sampling_straggler_ratio"] = t_max / t_mean
 
             # Ingest error info from results
             if error_counter is not None:
@@ -1843,7 +1968,11 @@ async def do_sync_training(
                 )
 
                 if config.remove_constant_reward_groups:
-                    trajectory_groups_P = remove_constant_reward_groups(trajectory_groups_P)
+                    env_group_builders_P, trajectory_groups_P = (
+                        remove_constant_reward_groups_with_builders(
+                            env_group_builders_P, trajectory_groups_P
+                        )
+                    )
 
                 # Train step
                 sampling_client, train_step_metrics = await do_train_step_and_get_sampling_client(
@@ -1867,6 +1996,7 @@ async def do_sync_training(
                     )
 
         metrics.update(window.get_timing_metrics())
+        metrics.update(compute_perf_metrics(metrics))
         if error_counter is not None:
             metrics.update(error_counter.get_metrics())
         window.save_timing(i_batch, store=ml_logger.store)
@@ -1944,6 +2074,38 @@ async def main(
         wandb_project=config.wandb_project,
         config=config,
         wandb_name=config.wandb_name,
+    )
+    write_run_fingerprint(
+        config.log_path,
+        extra_metadata={
+            "model_name": config.model_name,
+            "tokenizer_path": config.tokenizer_path,
+            "renderer_name": config.renderer_name,
+            "recipe_name": config.recipe_name,
+            "learning_rate": config.learning_rate,
+            "loss_fn": config.loss_fn,
+            "loss_fn_config": config.loss_fn_config,
+            "lora_rank": config.lora_rank,
+            "num_substeps": config.num_substeps,
+            "max_tokens": config.max_tokens,
+            "temperature": config.temperature,
+            "kl_penalty_coef": config.kl_penalty_coef,
+            "kl_discount_factor": config.kl_discount_factor,
+            "remove_constant_reward_groups": config.remove_constant_reward_groups,
+            "max_steps": config.max_steps,
+            "seed": config.seed,
+            "deterministic": config.deterministic,
+            "load_checkpoint_path": config.load_checkpoint_path,
+            "execution_mode": (
+                "async"
+                if config.async_config is not None
+                else (
+                    "stream_minibatch"
+                    if config.stream_minibatch_config is not None
+                    else "sync"
+                )
+            ),
+        },
     )
     store = ml_logger.store
     if config.enable_trace:

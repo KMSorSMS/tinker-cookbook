@@ -6,6 +6,8 @@ and assembling training batches.
 """
 
 import logging
+from collections.abc import Sequence
+from typing import TypeVar
 
 import tinker
 import torch
@@ -18,6 +20,7 @@ from tinker_cookbook.supervised.common import (
 from tinker_cookbook.utils.misc_utils import all_same, safezip
 
 logger = logging.getLogger(__name__)
+_TBuilder = TypeVar("_TBuilder")
 
 
 def compute_advantages(trajectory_groups_P: list[TrajectoryGroup]) -> list[torch.Tensor]:
@@ -260,3 +263,24 @@ def remove_constant_reward_groups(
         return trajectory_groups_P[0:1]  # return singleton list in case empty
         # list will cause problems
     return new_groups
+
+
+def remove_constant_reward_groups_with_builders(
+    env_group_builders_P: Sequence[_TBuilder],
+    trajectory_groups_P: list[TrajectoryGroup],
+) -> tuple[list[_TBuilder], list[TrajectoryGroup]]:
+    """Filter out constant-reward trajectory groups in lockstep with their builders.
+
+    Preserves tag-to-group alignment when ``remove_constant_reward_groups=True``.
+    If all groups have uniform rewards, returns the first ``(builder, group)`` pair
+    to match :func:`remove_constant_reward_groups`.
+    """
+    filtered_pairs = [
+        (builder, group)
+        for builder, group in safezip(env_group_builders_P, trajectory_groups_P)
+        if not all_same(group.get_total_rewards())
+    ]
+    if not filtered_pairs:
+        logger.warning("All rewards are uniform. There will be no gradient")
+        return list(env_group_builders_P[:1]), trajectory_groups_P[:1]
+    return [b for b, _ in filtered_pairs], [g for _, g in filtered_pairs]

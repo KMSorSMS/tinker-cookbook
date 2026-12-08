@@ -225,10 +225,18 @@ def convert_episodes_to_trajectory_group(episodes: Sequence[vf.Episode]) -> Traj
     )
 
 class VerifiersRLDataset(RLDataset):
-    def __init__(self, tasks: list[vf.Task], vf_env: vf.Env, groups_per_batch: int):
+    def __init__(
+        self,
+        tasks: list[vf.Task],
+        vf_env: vf.Env,
+        groups_per_batch: int,
+        *,
+        tag_by_task_name: bool = False,
+    ):
         self.tasks = tasks
         self.vf_env = vf_env
         self.groups_per_batch = groups_per_batch
+        self.tag_by_task_name = tag_by_task_name
 
     def __len__(self) -> int:
         return (len(self.tasks) + self.groups_per_batch - 1) // self.groups_per_batch
@@ -237,7 +245,12 @@ class VerifiersRLDataset(RLDataset):
         start = index * self.groups_per_batch
         end = min(len(self.tasks), start + self.groups_per_batch)
         return [
-            VerifiersEnvGroupBuilder(vf_env=self.vf_env, task=self.tasks[j], step=index)
+            VerifiersEnvGroupBuilder(
+                vf_env=self.vf_env,
+                task=self.tasks[j],
+                step=index,
+                tag_by_task_name=self.tag_by_task_name,
+            )
             for j in range(start, end)
         ]
 
@@ -261,6 +274,7 @@ class VerifiersRLDatasetBuilder(RLDatasetBuilder):
     dataset_n: int = -1
     dataset_seed: int | None = None
     num_epochs: int = 1
+    tag_by_task_name: bool = False
 
     async def __call__(self) -> tuple[RLDataset, RLDataset | None]:
         vf_env = get_vf_env()
@@ -285,7 +299,15 @@ class VerifiersRLDatasetBuilder(RLDatasetBuilder):
                     epoch_tasks
                 )
             tasks.extend(epoch_tasks)
-        return VerifiersRLDataset(tasks, vf_env, self.groups_per_batch), None
+        return (
+            VerifiersRLDataset(
+                tasks,
+                vf_env,
+                self.groups_per_batch,
+                tag_by_task_name=self.tag_by_task_name,
+            ),
+            None,
+        )
 
 
 class VerifiersEnvGroupBuilder(EnvGroupBuilder):
@@ -300,10 +322,18 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
     override in train.py is a closure over shared state).
     """
 
-    def __init__(self, vf_env: vf.Env, task: vf.Task, *, step: int | None = None):
+    def __init__(
+        self,
+        vf_env: vf.Env,
+        task: vf.Task,
+        *,
+        step: int | None = None,
+        tag_by_task_name: bool = False,
+    ):
         self.vf_env = vf_env
         self.task = task
         self.step = step
+        self.tag_by_task_name = tag_by_task_name
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
@@ -322,10 +352,13 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
         self.vf_env = vf_env
         self.task = state["task"]
         self.step = state.get("step")
+        self.tag_by_task_name = state.get("tag_by_task_name", False)
 
     async def make_envs(self):
         return []  # unused: train.py overrides the group rollout wholesale
 
     def logging_tags(self) -> list[str]:
+        if not self.tag_by_task_name:
+            return []
         name = self.task.data.name
         return [name] if name else []
