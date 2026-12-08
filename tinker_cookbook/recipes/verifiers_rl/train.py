@@ -86,6 +86,10 @@ class CLIConfig:
     mis_token_high: float | None = None
     tis_clip_low: float | None = None
     tis_clip_high: float | None = None
+    # Optional Replayable Trajectory Dataflow (RTD) tape record / offline replay
+    record_trajectory_tape: bool = False
+    replay_trajectory_tape_path: str | None = None
+    replay_rescore_fn: str | None = None
 
 
 async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
@@ -106,6 +110,54 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
     env_args = json.loads(cli_config.vf_env_args) if cli_config.vf_env_args else {}
+    dataset_builder = VerifiersRLDatasetBuilder(
+        vf_env_id=cli_config.vf_env_id,
+        vf_env_args=env_args,
+        groups_per_batch=cli_config.groups_per_batch,
+        dataset_n=cli_config.dataset_n,
+        dataset_seed=dataset_seed,
+        num_epochs=cli_config.num_epochs,
+    )
+
+    config = train.Config(
+        learning_rate=cli_config.learning_rate,
+        dataset_builder=dataset_builder,
+        model_name=cli_config.model_name,
+        tokenizer_path=cli_config.tokenizer_path,
+        recipe_name="recipe_verifiers_rl",
+        renderer_name=cli_config.renderer_name,
+        max_tokens=cli_config.max_tokens,
+        temperature=cli_config.temperature,
+        lora_rank=cli_config.lora_rank,
+        kl_penalty_coef=cli_config.kl_penalty_coef,
+        num_substeps=cli_config.num_substeps,
+        wandb_project=cli_config.wandb_project,
+        wandb_name=cli_config.wandb_name or run_name,
+        log_path=log_path,
+        eval_every=cli_config.eval_every,
+        save_every=cli_config.save_every,
+        stream_minibatch_config=None,
+        max_steps=cli_config.max_steps,
+        seed=cli_config.seed,
+        deterministic=cli_config.deterministic,
+        save_run_fingerprint=cli_config.save_run_fingerprint,
+        mis_seq_low=cli_config.mis_seq_low,
+        mis_seq_high=cli_config.mis_seq_high,
+        mis_veto_ratio=cli_config.mis_veto_ratio,
+        mis_token_low=cli_config.mis_token_low,
+        mis_token_high=cli_config.mis_token_high,
+        tis_clip_low=cli_config.tis_clip_low,
+        tis_clip_high=cli_config.tis_clip_high,
+        record_trajectory_tape=cli_config.record_trajectory_tape,
+        replay_trajectory_tape_path=cli_config.replay_trajectory_tape_path,
+        replay_rescore_fn=cli_config.replay_rescore_fn,
+    )
+
+    # Offline tape replay bypasses verifiers sandboxes and TinkerGenerateServer completely.
+    if cli_config.replay_trajectory_tape_path is not None:
+        await train.main(config)
+        return
+
     sampling_extra = (
         {"chat_template_kwargs": json.loads(cli_config.chat_template_kwargs)}
         if cli_config.chat_template_kwargs
@@ -187,46 +239,6 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     # pipeline resolves it. (Rebinding the name re-exported on rl.train has
     # no effect on calls made inside tinker_cookbook.rl.rollouts.)
     rollouts.do_group_rollout = verifiers_do_group_rollout
-
-    dataset_builder = VerifiersRLDatasetBuilder(
-        vf_env_id=cli_config.vf_env_id,
-        vf_env_args=env_args,
-        groups_per_batch=cli_config.groups_per_batch,
-        dataset_n=cli_config.dataset_n,
-        dataset_seed=dataset_seed,
-        num_epochs=cli_config.num_epochs,
-    )
-
-    config = train.Config(
-        learning_rate=cli_config.learning_rate,
-        dataset_builder=dataset_builder,
-        model_name=cli_config.model_name,
-        tokenizer_path=cli_config.tokenizer_path,
-        recipe_name="recipe_verifiers_rl",
-        renderer_name=cli_config.renderer_name,
-        max_tokens=cli_config.max_tokens,
-        temperature=cli_config.temperature,
-        lora_rank=cli_config.lora_rank,
-        kl_penalty_coef=cli_config.kl_penalty_coef,
-        num_substeps=cli_config.num_substeps,
-        wandb_project=cli_config.wandb_project,
-        wandb_name=cli_config.wandb_name or run_name,
-        log_path=log_path,
-        eval_every=cli_config.eval_every,
-        save_every=cli_config.save_every,
-        stream_minibatch_config=None,
-        max_steps=cli_config.max_steps,
-        seed=cli_config.seed,
-        deterministic=cli_config.deterministic,
-        save_run_fingerprint=cli_config.save_run_fingerprint,
-        mis_seq_low=cli_config.mis_seq_low,
-        mis_seq_high=cli_config.mis_seq_high,
-        mis_veto_ratio=cli_config.mis_veto_ratio,
-        mis_token_low=cli_config.mis_token_low,
-        mis_token_high=cli_config.mis_token_high,
-        tis_clip_low=cli_config.tis_clip_low,
-        tis_clip_high=cli_config.tis_clip_high,
-    )
 
     async with generate_server, vf_env.serving():
         await train.main(config)

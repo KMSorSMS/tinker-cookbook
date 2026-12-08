@@ -70,6 +70,13 @@ from tinker_cookbook.rl.rollouts import (
     do_group_rollout_and_filter_constant_reward,
     set_rollout_executor,
 )
+from tinker_cookbook.rl.trajectory_tape import (
+    TAPE_DIRNAME,
+    TrajectoryTapeReader,
+    TrajectoryTapeWriter,
+    apply_rescore_to_step,
+    load_rescore_fn,
+)
 from tinker_cookbook.rl.types import (
     EnvGroupBuilder,
     RLDataset,
@@ -629,6 +636,15 @@ class Config:
     seed: int | None = None
     deterministic: bool = False
     save_run_fingerprint: bool = True
+    # Replayable Trajectory Dataflow (RTD) — independently opt-in trajectory tape:
+    # - record_trajectory_tape=True writes immutable per-step TrajectoryGroups under
+    #   <log_path>/trajectory_tape/ (before constant-reward filtering).
+    # - replay_trajectory_tape_path replays a recorded tape directly into training,
+    #   skipping live sampling and external sandboxes.
+    # - replay_rescore_fn ("pkg.mod:fn") optionally rescores/filters each replayed group.
+    record_trajectory_tape: bool = False
+    replay_trajectory_tape_path: str | None = None
+    replay_rescore_fn: str | None = None
 
     def effective_loss_fn_config(self) -> dict[str, Any] | None:
         """Merge optional top-level MIS/TIS guardrails into ``loss_fn_config`` and validate bounds."""
@@ -1887,7 +1903,7 @@ async def do_sync_training(
     training_client: tinker.TrainingClient,
     kl_reference_client: tinker.SamplingClient | None,
     evaluators: list[SamplingClientEvaluator],
-    dataset: RLDataset,
+    dataset: RLDataset | None,
     ml_logger: ml_log.Logger,
     tokenizer: Tokenizer,
     error_counter: RolloutErrorCounter | None = None,
@@ -1928,6 +1944,28 @@ async def do_sync_training(
         training_client, checkpoint_mgr, start_batch, start_batch
     )
 
+    tape_writer = (
+        TrajectoryTapeWriter(
+            Path(config.log_path) / TAPE_DIRNAME,
+            metadata={
+                "model_name": config.model_name,
+                "recipe_name": config.recipe_name,
+                "seed": config.seed,
+                "deterministic": config.deterministic,
+                "max_tokens": config.max_tokens,
+                "temperature": config.temperature,
+            },
+        )
+        if config.record_trajectory_tape
+        else None
+    )
+    tape_reader = (
+        TrajectoryTapeReader(config.replay_trajectory_tape_path)
+        if config.replay_trajectory_tape_path is not None
+        else None
+    )
+    rescore_fn = load_rescore_fn(config.replay_rescore_fn) if tape_reader is not None else None
+
     for i_batch in range(start_batch, end_batch):
         metrics: dict[str, Any] = {
             "progress/batch": i_batch,
@@ -1943,82 +1981,115 @@ async def do_sync_training(
                 )
                 metrics.update(eval_metrics)
 
-            # Get batch and sample trajectories
-            env_group_builders_P = dataset.get_batch(i_batch)
-
             # Initialize logtree trace for this iteration if logging is enabled
             iter_dir = iteration_dir(config.log_path, i_batch)
-            group_sampling_times: list[float] = []
 
-            async def _timed_group_rollout(
-                builder: EnvGroupBuilder, group_idx: int
-            ) -> TrajectoryGroup | None:
-                t0 = time.perf_counter()
-                try:
-                    return await do_group_rollout_and_filter_constant_reward(
-                        sampling_client,
-                        builder,
-                        max_tokens=config.max_tokens,
-                        temperature=config.temperature,
-                        do_remove_constant_reward_groups=False,
-                        enable_logging=group_idx < config.num_groups_to_log,
-                        strategy=strategy,
-                        termination=config.effective_termination(),
-                        rollout_seed=(
-                            derive_seed(config.seed, i_batch, group_idx)
-                            if config.seed is not None
-                            else None
-                        ),
-                    )
-                finally:
-                    group_sampling_times.append(time.perf_counter() - t0)
-
-            async with trace.scope_span("sampling"):
-                with _get_logtree_scope(
-                    output_dir=iter_dir,
-                    num_groups_to_log=config.num_groups_to_log,
-                    f_name="train",
-                    scope_name=f"RL Iteration {i_batch}",
-                    iteration=i_batch,
-                    store=ml_logger.store,
-                ):
-                    # Note: do_remove_constant_reward_groups=False here because we remove
-                    # constant reward groups after all rollouts are collected (below)
-                    results_P = await gather_with_progress(
-                        (
-                            _timed_group_rollout(builder, i)
-                            for i, builder in enumerate(env_group_builders_P)
-                        ),
-                        desc=f"Sampling batch {i_batch}",
-                    )
-            if group_sampling_times:
-                t_max = max(group_sampling_times)
-                t_min = min(group_sampling_times)
-                t_mean = sum(group_sampling_times) / len(group_sampling_times)
-                metrics["time/sampling_time_max"] = t_max
-                metrics["time/sampling_time_min"] = t_min
-                metrics["time/sampling_time_mean"] = t_mean
-                if t_mean > 0.0:
-                    metrics["time/sampling_straggler_ratio"] = t_max / t_mean
-
-            # Ingest error info from results
-            if error_counter is not None:
-                for result in results_P:
-                    error_counter.ingest(result)
-
-            # Filter out None results (from errored or fully-failed groups)
-            successful = [
-                (builder, tg)
-                for builder, tg in safezip(env_group_builders_P, results_P)
-                if tg is not None
-            ]
-            batch_skipped = not successful
-            if batch_skipped:
-                logger.warning(f"Batch {i_batch}: all groups failed or filtered, skipping batch")
+            if tape_reader is not None:
+                # Offline Replayable Trajectory Dataflow: skip live sampling & sandboxes
+                tape_record = tape_reader.load_step(i_batch)
+                if rescore_fn is not None:
+                    tape_record = apply_rescore_to_step(tape_record, rescore_fn)
+                metrics["repro/replay_from_tape"] = 1.0
+                batch_skipped = tape_record.skipped or not tape_record.trajectory_groups
+                if batch_skipped:
+                    logger.warning(f"Batch {i_batch}: replayed tape step is empty/skipped, skipping batch")
+                else:
+                    env_group_builders_P = tape_record.make_builders()
+                    trajectory_groups_P = tape_record.trajectory_groups
             else:
-                env_group_builders_P = [s[0] for s in successful]
-                trajectory_groups_P: list[TrajectoryGroup] = [s[1] for s in successful]
+                assert dataset is not None
+                # Get batch and sample trajectories
+                env_group_builders_P = dataset.get_batch(i_batch)
+                group_sampling_times: list[float] = []
 
+                async def _timed_group_rollout(
+                    builder: EnvGroupBuilder, group_idx: int
+                ) -> TrajectoryGroup | None:
+                    t0 = time.perf_counter()
+                    try:
+                        return await do_group_rollout_and_filter_constant_reward(
+                            sampling_client,
+                            builder,
+                            max_tokens=config.max_tokens,
+                            temperature=config.temperature,
+                            do_remove_constant_reward_groups=False,
+                            enable_logging=group_idx < config.num_groups_to_log,
+                            strategy=strategy,
+                            termination=config.effective_termination(),
+                            rollout_seed=(
+                                derive_seed(config.seed, i_batch, group_idx)
+                                if config.seed is not None
+                                else None
+                            ),
+                        )
+                    finally:
+                        group_sampling_times.append(time.perf_counter() - t0)
+
+                async with trace.scope_span("sampling"):
+                    with _get_logtree_scope(
+                        output_dir=iter_dir,
+                        num_groups_to_log=config.num_groups_to_log,
+                        f_name="train",
+                        scope_name=f"RL Iteration {i_batch}",
+                        iteration=i_batch,
+                        store=ml_logger.store,
+                    ):
+                        # Note: do_remove_constant_reward_groups=False here because we remove
+                        # constant reward groups after all rollouts are collected (below)
+                        results_P = await gather_with_progress(
+                            (
+                                _timed_group_rollout(builder, i)
+                                for i, builder in enumerate(env_group_builders_P)
+                            ),
+                            desc=f"Sampling batch {i_batch}",
+                        )
+                if group_sampling_times:
+                    t_max = max(group_sampling_times)
+                    t_min = min(group_sampling_times)
+                    t_mean = sum(group_sampling_times) / len(group_sampling_times)
+                    metrics["time/sampling_time_max"] = t_max
+                    metrics["time/sampling_time_min"] = t_min
+                    metrics["time/sampling_time_mean"] = t_mean
+                    if t_mean > 0.0:
+                        metrics["time/sampling_straggler_ratio"] = t_max / t_mean
+
+                # Ingest error info from results
+                if error_counter is not None:
+                    for result in results_P:
+                        error_counter.ingest(result)
+
+                # Filter out None results (from errored or fully-failed groups)
+                successful = [
+                    (builder, tg)
+                    for builder, tg in safezip(env_group_builders_P, results_P)
+                    if tg is not None
+                ]
+                batch_skipped = not successful
+                if batch_skipped:
+                    logger.warning(f"Batch {i_batch}: all groups failed or filtered, skipping batch")
+                    if tape_writer is not None:
+                        tape_writer.write_step(
+                            step=i_batch,
+                            trajectory_groups=[],
+                            tags_per_group=[],
+                            skipped=True,
+                        )
+                else:
+                    env_group_builders_P = [s[0] for s in successful]
+                    trajectory_groups_P = [s[1] for s in successful]
+                    if tape_writer is not None:
+                        tape_writer.write_step(
+                            step=i_batch,
+                            trajectory_groups=trajectory_groups_P,
+                            tags_per_group=[b.logging_tags() for b in env_group_builders_P],
+                            sampling_client_steps=[i_batch] * len(trajectory_groups_P),
+                            skipped=False,
+                            metadata={
+                                "batch_prompt_hash": compute_batch_prompt_hash(trajectory_groups_P),
+                            },
+                        )
+
+            if not batch_skipped:
                 _maybe_export_rollout_summary_jsonl(
                     config=config,
                     base_name="train",
@@ -2057,7 +2128,8 @@ async def do_sync_training(
                 )
 
                 metrics.update(train_step_metrics)
-                dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
+                if dataset is not None:
+                    dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
 
                 # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
                 if checkpoint_mgr is not None:
@@ -2127,6 +2199,24 @@ async def main(
         asyncio.run(main(config=config))
     """
 
+    if config.record_trajectory_tape:
+        if config.stream_minibatch_config is not None:
+            raise ConfigurationError(
+                "record_trajectory_tape is incompatible with stream_minibatch_config"
+            )
+        if config.async_config is not None:
+            raise ConfigurationError("record_trajectory_tape is incompatible with async_config")
+    if config.replay_rescore_fn is not None and config.replay_trajectory_tape_path is None:
+        raise ConfigurationError("replay_rescore_fn requires replay_trajectory_tape_path")
+    if config.replay_trajectory_tape_path is not None:
+        if config.stream_minibatch_config is not None:
+            raise ConfigurationError(
+                "replay_trajectory_tape_path is incompatible with stream_minibatch_config"
+            )
+        if config.async_config is not None:
+            raise ConfigurationError("replay_trajectory_tape_path is incompatible with async_config")
+        # Fail fast if tape directory is missing or rescore_fn cannot be imported
+        load_rescore_fn(config.replay_rescore_fn)
     if config.deterministic:
         if config.seed is None:
             raise ConfigurationError("deterministic=True requires an explicit seed")
@@ -2167,6 +2257,9 @@ async def main(
                 "max_steps": config.max_steps,
                 "seed": config.seed,
                 "deterministic": config.deterministic,
+                "record_trajectory_tape": config.record_trajectory_tape,
+                "replay_trajectory_tape_path": config.replay_trajectory_tape_path,
+                "replay_rescore_fn": config.replay_rescore_fn,
                 "load_checkpoint_path": config.load_checkpoint_path,
                 "execution_mode": (
                     "async"
@@ -2242,8 +2335,16 @@ async def main(
     # Get tokenizer.
     tokenizer = get_tokenizer(config.tokenizer_path or config.model_name)
 
-    # Create dataset from thunk
-    dataset, maybe_test_dataset = await config.dataset_builder()
+    # Create dataset from thunk (skipped during offline tape replay so external sandboxes
+    # and datasets never need to be initialized).
+    if config.replay_trajectory_tape_path is not None:
+        tape_reader_for_len = TrajectoryTapeReader(config.replay_trajectory_tape_path)
+        dataset = None
+        maybe_test_dataset = None
+        num_batches = tape_reader_for_len.num_steps()
+    else:
+        dataset, maybe_test_dataset = await config.dataset_builder()
+        num_batches = len(dataset)
     # Build rollout strategy and error counter from config
     strategy = config.effective_rollout_strategy()
     error_counter = RolloutErrorCounter() if strategy.catches_group_errors else None
@@ -2258,7 +2359,6 @@ async def main(
             )
         )
 
-    num_batches = len(dataset)
     end_batch = min(config.max_steps, num_batches) if config.max_steps is not None else num_batches
     logger.info(f"Will train on {end_batch} batches")
 
