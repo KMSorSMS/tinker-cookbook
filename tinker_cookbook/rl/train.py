@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
@@ -544,6 +545,18 @@ class Config:
     # See https://tinker-docs.thinkingmachines.ai/losses
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: dict[str, Any] | None = None
+    # Independently opt-in train-inference mismatch (TIM) guardrails (merged into loss_fn_config).
+    # Geo-Sequence MIS (DeepSeek-V3.2 / ByteDance 2025.12): zero gradient for sequences whose
+    # geometric mean IS ratio falls outside [mis_seq_low, mis_seq_high] or any token exceeds mis_veto_ratio.
+    mis_seq_low: float | None = None
+    mis_seq_high: float | None = None
+    mis_veto_ratio: float | None = None
+    # Token-level ICEPOP / Token MIS: zero gradient for tokens outside [mis_token_low, mis_token_high].
+    mis_token_low: float | None = None
+    mis_token_high: float | None = None
+    # Token-level TIS (Yao 2025, importance_sampling only): clamp IS ratio to [tis_clip_low, tis_clip_high].
+    tis_clip_low: float | None = None
+    tis_clip_high: float | None = None
 
     # Number of optimizer steps per training iteration.
     # Useful for very large batch sizes.
@@ -615,6 +628,63 @@ class Config:
     # Determinism / reproducibility
     seed: int | None = None
     deterministic: bool = False
+    save_run_fingerprint: bool = True
+
+    def effective_loss_fn_config(self) -> dict[str, Any] | None:
+        """Merge optional top-level MIS/TIS guardrails into ``loss_fn_config`` and validate bounds."""
+        merged: dict[str, Any] = dict(self.loss_fn_config) if self.loss_fn_config else {}
+        mis_tis_fields = {
+            "mis_seq_low": self.mis_seq_low,
+            "mis_seq_high": self.mis_seq_high,
+            "mis_veto_ratio": self.mis_veto_ratio,
+            "mis_token_low": self.mis_token_low,
+            "mis_token_high": self.mis_token_high,
+            "tis_clip_low": self.tis_clip_low,
+            "tis_clip_high": self.tis_clip_high,
+        }
+        for key, value in mis_tis_fields.items():
+            if value is None:
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ConfigurationError(f"{key} must be a finite number, got {value!r}")
+            if key in merged and merged[key] != value:
+                raise ConfigurationError(
+                    f"Conflicting values for {key}: loss_fn_config[{key!r}]={merged[key]!r} vs {key}={value!r}"
+                )
+            merged[key] = float(value)
+
+        if not merged:
+            return None
+
+        for key in mis_tis_fields:
+            if key in merged and (type(merged[key]) not in (int, float) or not math.isfinite(merged[key])):
+                raise ConfigurationError(f"loss_fn_config[{key!r}] must be a finite number, got {merged[key]!r}")
+
+        tis_keys = ("tis_clip_low", "tis_clip_high")
+        if self.loss_fn != "importance_sampling":
+            bad_tis = [k for k in tis_keys if k in merged]
+            if bad_tis:
+                raise ConfigurationError(
+                    f"loss_fn={self.loss_fn!r} does not support {bad_tis}; use importance_sampling"
+                )
+        for key in ("mis_seq_low", "mis_seq_high", "mis_token_high", "tis_clip_high"):
+            if key in merged and merged[key] <= 0:
+                raise ConfigurationError(f"{key} must be > 0, got {merged[key]!r}")
+        for key in ("mis_token_low", "tis_clip_low"):
+            if key in merged and merged[key] < 0:
+                raise ConfigurationError(f"{key} must be >= 0, got {merged[key]!r}")
+        if "mis_veto_ratio" in merged and merged["mis_veto_ratio"] <= 1.0:
+            raise ConfigurationError(f"mis_veto_ratio must be > 1.0, got {merged['mis_veto_ratio']!r}")
+        for low_key, high_key in (
+            ("mis_seq_low", "mis_seq_high"),
+            ("mis_token_low", "mis_token_high"),
+            ("tis_clip_low", "tis_clip_high"),
+        ):
+            if low_key in merged and high_key in merged and merged[low_key] > merged[high_key]:
+                raise ConfigurationError(
+                    f"{low_key} ({merged[low_key]}) must be <= {high_key} ({merged[high_key]})"
+                )
+        return merged
 
     def effective_termination(self) -> TerminationRewardPolicy | None:
         """The termination policy this run trains with.
@@ -1646,7 +1716,7 @@ async def do_train_step_streaming_and_get_sampling_client(
                     await training_client.forward_backward_async(
                         [_remove_mask(d) for d in data_D],
                         loss_fn=config.loss_fn,
-                        loss_fn_config=config.loss_fn_config,
+                        loss_fn_config=config.effective_loss_fn_config(),
                     )
                 )
             substep_mb_action_tokens.append(mb_action_tokens)
@@ -1719,7 +1789,7 @@ async def do_train_step_streaming_and_get_sampling_client(
             all_training_entropies_D if all_have_entropies and all_training_entropies_D else None
         ),
         loss_fn=config.loss_fn,
-        loss_fn_config=config.loss_fn_config,
+        loss_fn_config=config.effective_loss_fn_config(),
     )
     metrics.update(full_batch_metrics)
     return sampling_client, metrics, all_wrapped_trajectory_groups
@@ -1786,7 +1856,7 @@ async def do_train_step_and_get_sampling_client(
         learning_rate=config.learning_rate,
         num_substeps=config.num_substeps,
         loss_fn=config.loss_fn,
-        loss_fn_config=config.loss_fn_config,
+        loss_fn_config=config.effective_loss_fn_config(),
         metrics=metrics,
         training_entropies_out=training_entropies_D,
     )
@@ -1801,7 +1871,7 @@ async def do_train_step_and_get_sampling_client(
         config.compute_post_kl,
         training_entropies_D=(training_entropies_D or None),
         loss_fn=config.loss_fn,
-        loss_fn_config=config.loss_fn_config,
+        loss_fn_config=config.effective_loss_fn_config(),
     )
     metrics.update(full_batch_metrics)
 
@@ -2075,38 +2145,40 @@ async def main(
         config=config,
         wandb_name=config.wandb_name,
     )
-    write_run_fingerprint(
-        config.log_path,
-        extra_metadata={
-            "model_name": config.model_name,
-            "tokenizer_path": config.tokenizer_path,
-            "renderer_name": config.renderer_name,
-            "recipe_name": config.recipe_name,
-            "learning_rate": config.learning_rate,
-            "loss_fn": config.loss_fn,
-            "loss_fn_config": config.loss_fn_config,
-            "lora_rank": config.lora_rank,
-            "num_substeps": config.num_substeps,
-            "max_tokens": config.max_tokens,
-            "temperature": config.temperature,
-            "kl_penalty_coef": config.kl_penalty_coef,
-            "kl_discount_factor": config.kl_discount_factor,
-            "remove_constant_reward_groups": config.remove_constant_reward_groups,
-            "max_steps": config.max_steps,
-            "seed": config.seed,
-            "deterministic": config.deterministic,
-            "load_checkpoint_path": config.load_checkpoint_path,
-            "execution_mode": (
-                "async"
-                if config.async_config is not None
-                else (
-                    "stream_minibatch"
-                    if config.stream_minibatch_config is not None
-                    else "sync"
-                )
-            ),
-        },
-    )
+    effective_loss_fn_config = config.effective_loss_fn_config()
+    if config.save_run_fingerprint:
+        write_run_fingerprint(
+            config.log_path,
+            extra_metadata={
+                "model_name": config.model_name,
+                "tokenizer_path": config.tokenizer_path,
+                "renderer_name": config.renderer_name,
+                "recipe_name": config.recipe_name,
+                "learning_rate": config.learning_rate,
+                "loss_fn": config.loss_fn,
+                "loss_fn_config": effective_loss_fn_config,
+                "lora_rank": config.lora_rank,
+                "num_substeps": config.num_substeps,
+                "max_tokens": config.max_tokens,
+                "temperature": config.temperature,
+                "kl_penalty_coef": config.kl_penalty_coef,
+                "kl_discount_factor": config.kl_discount_factor,
+                "remove_constant_reward_groups": config.remove_constant_reward_groups,
+                "max_steps": config.max_steps,
+                "seed": config.seed,
+                "deterministic": config.deterministic,
+                "load_checkpoint_path": config.load_checkpoint_path,
+                "execution_mode": (
+                    "async"
+                    if config.async_config is not None
+                    else (
+                        "stream_minibatch"
+                        if config.stream_minibatch_config is not None
+                        else "sync"
+                    )
+                ),
+            },
+        )
     store = ml_logger.store
     if config.enable_trace:
         # Get and rename the current (main) task

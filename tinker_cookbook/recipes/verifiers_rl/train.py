@@ -77,6 +77,15 @@ class CLIConfig:
     max_steps: int | None = None
     seed: int | None = None
     deterministic: bool = False
+    save_run_fingerprint: bool = True
+    # Optional independent MIS/TIS guardrails
+    mis_seq_low: float | None = None
+    mis_seq_high: float | None = None
+    mis_veto_ratio: float | None = None
+    mis_token_low: float | None = None
+    mis_token_high: float | None = None
+    tis_clip_low: float | None = None
+    tis_clip_high: float | None = None
 
 
 async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
@@ -209,6 +218,14 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         max_steps=cli_config.max_steps,
         seed=cli_config.seed,
         deterministic=cli_config.deterministic,
+        save_run_fingerprint=cli_config.save_run_fingerprint,
+        mis_seq_low=cli_config.mis_seq_low,
+        mis_seq_high=cli_config.mis_seq_high,
+        mis_veto_ratio=cli_config.mis_veto_ratio,
+        mis_token_low=cli_config.mis_token_low,
+        mis_token_high=cli_config.mis_token_high,
+        tis_clip_low=cli_config.tis_clip_low,
+        tis_clip_high=cli_config.tis_clip_high,
     )
 
     async with generate_server, vf_env.serving():

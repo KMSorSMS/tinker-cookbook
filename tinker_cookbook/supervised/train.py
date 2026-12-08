@@ -33,7 +33,7 @@ from tinker_cookbook.supervised.nll_evaluator import NLLEvaluator
 from tinker_cookbook.supervised.types import SupervisedDatasetBuilder
 from tinker_cookbook.tokenizer_utils import get_tokenizer
 from tinker_cookbook.utils import ml_log, trace
-from tinker_cookbook.utils.determinism import seed_everything
+from tinker_cookbook.utils.determinism import seed_everything, write_run_fingerprint
 from tinker_cookbook.utils.git_rev import recipe_user_metadata
 from tinker_cookbook.utils.lr_scheduling import LRSchedule, compute_schedule_lr_multiplier
 from tinker_cookbook.utils.misc_utils import iteration_dir
@@ -129,6 +129,7 @@ class Config:
     # Determinism / reproducibility
     seed: int | None = None
     deterministic: bool = False
+    save_run_fingerprint: bool = True
 
     # Infrastructure parameters
     base_url: str | None = None
@@ -316,6 +317,23 @@ async def main(config: Config):
         config=config,
         do_configure_logging_module=True,
     )
+    if config.save_run_fingerprint:
+        write_run_fingerprint(
+            config.log_path,
+            extra_metadata={
+                "model_name": config.model_name,
+                "renderer_name": config.renderer_name,
+                "recipe_name": config.recipe_name,
+                "learning_rate": config.learning_rate,
+                "lr_schedule": config.lr_schedule,
+                "num_epochs": config.num_epochs,
+                "lora_rank": config.lora_rank,
+                "max_steps": config.max_steps,
+                "seed": config.seed,
+                "deterministic": config.deterministic,
+                "load_checkpoint_path": config.load_checkpoint_path,
+            },
+        )
     store = ml_logger.store
     if config.enable_trace:
         # Get and rename the current (main) task
