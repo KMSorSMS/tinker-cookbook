@@ -1576,12 +1576,17 @@ async def compute_full_batch_metrics_and_get_sampling_client(
     training_entropies_D: list[torch.Tensor] | None = None,
     loss_fn: LossFnType | None = None,
     loss_fn_config: dict[str, Any] | None = None,
-) -> tuple[tinker.SamplingClient, dict[str, Any]]:
+    need_sampling_client: bool = True,
+    start_batch: int = 0,
+) -> tuple[tinker.SamplingClient | None, dict[str, Any]]:
     """Compute end-of-iteration metrics and return a fresh sampling client.
 
     Calculates KL divergence between the sampling and training log-probs,
     saves a checkpoint (if due), and optionally computes post-update KL
-    metrics using the newly checkpointed weights.
+    metrics using the newly checkpointed weights. When ``need_sampling_client``
+    is ``False`` (e.g. offline trajectory tape replay with no evaluators and
+    ``compute_post_kl=False``), periodic checkpoints are still persisted on
+    schedule while skipping unnecessary sampler weight exports.
     """
     metrics = {}
 
@@ -1596,9 +1601,16 @@ async def compute_full_batch_metrics_and_get_sampling_client(
         )
         metrics.update(kl_sample_train_metrics)
 
+    if not need_sampling_client and not do_compute_post_kl:
+        if i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch):
+            await checkpoint_mgr.save_periodic_async(
+                step=i_batch, loop_state={"batch": i_batch}
+            )
+        return None, metrics
+
     # Get a sampling client using the new weights
     sampling_client, checkpoint_metrics = await save_checkpoint_and_get_sampling_client(
-        training_client, checkpoint_mgr, i_batch
+        training_client, checkpoint_mgr, i_batch, start_batch
     )
     metrics.update(checkpoint_metrics)
 
@@ -1821,7 +1833,10 @@ async def do_train_step_and_get_sampling_client(
     tokenizer: Tokenizer,
     env_group_builders_P: Sequence[EnvGroupBuilder],
     trajectory_groups_P: list[TrajectoryGroup],
-) -> tuple[tinker.SamplingClient, dict[str, Any]]:
+    *,
+    need_sampling_client: bool = True,
+    start_batch: int = 0,
+) -> tuple[tinker.SamplingClient | None, dict[str, Any]]:
     """Prepare a minibatch, run one training step, and return updated weights.
 
     This is the standard (non-streaming) single-iteration training step. It
@@ -1888,6 +1903,8 @@ async def do_train_step_and_get_sampling_client(
         training_entropies_D=(training_entropies_D or None),
         loss_fn=config.loss_fn,
         loss_fn_config=config.effective_loss_fn_config(),
+        need_sampling_client=need_sampling_client,
+        start_batch=start_batch,
     )
     metrics.update(full_batch_metrics)
 
@@ -1938,12 +1955,7 @@ async def do_sync_training(
         strategy (RolloutStrategy | None): Rollout error handling strategy.
             Defaults to None.
     """
-    # Initial sampling client
     assert checkpoint_mgr is not None
-    sampling_client, _ = await save_checkpoint_and_get_sampling_client(
-        training_client, checkpoint_mgr, start_batch, start_batch
-    )
-
     tape_writer = (
         TrajectoryTapeWriter(
             Path(config.log_path) / TAPE_DIRNAME,
@@ -1966,6 +1978,17 @@ async def do_sync_training(
     )
     rescore_fn = load_rescore_fn(config.replay_rescore_fn) if tape_reader is not None else None
 
+    needs_sampling_client = (
+        tape_reader is None
+        or (bool(evaluators) and config.eval_every > 0)
+        or config.compute_post_kl
+    )
+    sampling_client: tinker.SamplingClient | None = None
+    if needs_sampling_client:
+        sampling_client, _ = await save_checkpoint_and_get_sampling_client(
+            training_client, checkpoint_mgr, start_batch, start_batch
+        )
+
     for i_batch in range(start_batch, end_batch):
         metrics: dict[str, Any] = {
             "progress/batch": i_batch,
@@ -1975,7 +1998,8 @@ async def do_sync_training(
 
         with trace.trace_iteration(step=i_batch) as window:
             # Run evaluations
-            if config.eval_every > 0 and i_batch % config.eval_every == 0:
+            if config.eval_every > 0 and i_batch % config.eval_every == 0 and evaluators:
+                assert sampling_client is not None
                 eval_metrics = await run_evaluations_parallel(
                     evaluators, sampling_client, config, i_batch, store=ml_logger.store
                 )
@@ -2125,6 +2149,8 @@ async def do_sync_training(
                     tokenizer,
                     env_group_builders_P,
                     trajectory_groups_P,
+                    need_sampling_client=needs_sampling_client,
+                    start_batch=start_batch,
                 )
 
                 metrics.update(train_step_metrics)
@@ -2339,9 +2365,19 @@ async def main(
     # and datasets never need to be initialized).
     if config.replay_trajectory_tape_path is not None:
         tape_reader_for_len = TrajectoryTapeReader(config.replay_trajectory_tape_path)
+        available = tape_reader_for_len.available_steps()
+        if not available:
+            raise ConfigurationError(
+                f"Trajectory tape has no recorded steps: {tape_reader_for_len.tape_dir}"
+            )
         dataset = None
         maybe_test_dataset = None
         num_batches = tape_reader_for_len.num_steps()
+        if start_batch < num_batches and start_batch not in available:
+            raise ConfigurationError(
+                f"Trajectory tape {tape_reader_for_len.tape_dir} is missing start_batch={start_batch} "
+                f"(available steps: {available[0]}..{available[-1]})"
+            )
     else:
         dataset, maybe_test_dataset = await config.dataset_builder()
         num_batches = len(dataset)

@@ -26,6 +26,7 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -59,15 +60,28 @@ def _step_filename(step: int) -> str:
 
 
 def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, bool, int, float)):
+    if value is None or isinstance(value, (str, bool, int)):
         return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_json_safe(v) for v in value]
+        try:
+            return sorted(items)
+        except TypeError:
+            return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, allow_nan=False))
+    if hasattr(value, "tolist"):
+        try:
+            return _json_safe(value.tolist())
+        except Exception:
+            pass
     if hasattr(value, "item"):
         try:
-            return value.item()
+            return _json_safe(value.item())
         except Exception:
             pass
     return str(value)
@@ -207,7 +221,7 @@ class TapeStepRecord:
 
 
 def _canonical_body_sha256(body: dict[str, Any]) -> str:
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -269,7 +283,7 @@ class TrajectoryTapeWriter:
         }
         out_path = self.tape_dir / _step_filename(step)
         compressed = gzip.compress(
-            json.dumps(envelope, separators=(",", ":")).encode("utf-8"),
+            json.dumps(envelope, separators=(",", ":"), allow_nan=False).encode("utf-8"),
             compresslevel=3,
         )
         _atomic_write_bytes(out_path, compressed)

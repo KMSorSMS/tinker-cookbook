@@ -229,6 +229,11 @@ class TestDoSyncTrainingRecordAndReplay:
         class _RecordingTrainingClient:
             def __init__(self) -> None:
                 self.captured_datums: list[list[tinker.Datum]] = []
+                self.sampler_saves = 0
+
+            async def save_weights_and_get_sampling_client_async(self):
+                self.sampler_saves += 1
+                return SimpleNamespace()
 
             async def forward_backward_async(
                 self, data: list[tinker.Datum], loss_fn: str, loss_fn_config: dict | None = None
@@ -249,6 +254,12 @@ class TestDoSyncTrainingRecordAndReplay:
                 return _FakeFuture(SimpleNamespace(metrics={"grad_norm": 0.1}))
 
         class _DummyCheckpointMgr:
+            def should_save_periodic(self, step: int) -> bool:
+                return False
+
+            async def save_periodic_async(self, *args, **kwargs):
+                return {}
+
             async def save_checkpoint_async(self, *args, **kwargs):
                 return {}
 
@@ -353,6 +364,7 @@ class TestDoSyncTrainingRecordAndReplay:
                         d2.loss_fn_inputs[key].to_torch(),
                     )
         assert all(m.get("repro/replay_from_tape") == 1.0 for _, m in replay_logger.logged)
+        assert replay_client.sampler_saves == 0
 
         # 3. Replay with rescore_fn flips advantages cleanly
         rescore_dir = tmp_path / "run_rescore"
@@ -416,6 +428,58 @@ def test_verifiers_rl_cli_wires_trajectory_tape_fields() -> None:
             and node.func.attr == "Config"
         ):
             forwarded.update(kw.arg for kw in node.keywords if kw.arg is not None)
-    tape_fields = {"record_trajectory_tape", "replay_trajectory_tape_path", "replay_rescore_fn"}
+    tape_fields = {
+        "record_trajectory_tape",
+        "replay_trajectory_tape_path",
+        "replay_rescore_fn",
+        "loss_fn",
+        "loss_fn_config",
+        "remove_constant_reward_groups",
+        "compute_post_kl",
+        "load_checkpoint_path",
+    }
     assert tape_fields <= cli_fields
     assert tape_fields <= forwarded
+
+
+def test_dirty_numpy_set_nan_metrics_serialize_strict_rfc8259_json(tmp_path: Path) -> None:
+    import gzip
+    import numpy as np
+
+    writer = TrajectoryTapeWriter(tmp_path / TAPE_DIRNAME)
+    tg = TrajectoryGroup(
+        trajectories_G=[
+            Trajectory(
+                transitions=[
+                    Transition(
+                        ob=tinker.ModelInput.from_ints([1, 2]),
+                        ac=TokensWithLogprobs(tokens=[3], maybe_logprobs=[-0.5]),
+                        reward=0.0,
+                        episode_done=True,
+                        metrics={
+                            "arr": np.array([1, 2, 3]),  # type: ignore[dict-item]
+                            "f32": np.float32(1.5),  # type: ignore[dict-item]
+                            "bad_nan": float("nan"),
+                        },
+                        logs={"tags_set": {"b", "a"}},  # type: ignore[dict-item]
+                    )
+                ],
+                final_ob=tinker.ModelInput.from_ints([1, 2, 3]),
+            )
+        ],
+        final_rewards_G=[1.0],
+        metrics_G=[{"arr": np.array([4.0, 5.0]), "inf_v": float("inf")}],  # type: ignore[list-item]
+    )
+    step_path = writer.write_step(step=0, trajectory_groups=[tg], tags_per_group=[["dirty"]])
+    raw_text = gzip.decompress(step_path.read_bytes()).decode("utf-8")
+    # Strict RFC-8259: reject NaN/Infinity tokens
+    json.loads(
+        raw_text,
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC8259 constant {c}")),
+    )
+    rec = TrajectoryTapeReader(tmp_path / TAPE_DIRNAME).load_step(0)
+    assert rec.trajectory_groups[0].metrics_G[0]["arr"] == [4.0, 5.0]
+    assert rec.trajectory_groups[0].metrics_G[0]["inf_v"] is None
+    assert rec.trajectory_groups[0].trajectories_G[0].transitions[0].metrics["arr"] == [1, 2, 3]
+    assert rec.trajectory_groups[0].trajectories_G[0].transitions[0].metrics["bad_nan"] is None
+    assert rec.trajectory_groups[0].trajectories_G[0].transitions[0].logs["tags_set"] == ["a", "b"]

@@ -9,6 +9,7 @@ from typing import cast
 
 import chz
 import verifiers.v1 as vf
+from tinker.types import LossFnType
 from verifiers.v1.utils.trace_store import append_episode
 
 from tinker_cookbook import cli_utils
@@ -57,6 +58,11 @@ class CLIConfig:
     groups_per_batch: int = 32
     num_substeps: int = 1
     learning_rate: float = 1e-5
+    loss_fn: LossFnType = "importance_sampling"
+    loss_fn_config: str | None = None  # optional JSON dict forwarded to train.Config.loss_fn_config
+    remove_constant_reward_groups: bool = False
+    compute_post_kl: bool = False
+    load_checkpoint_path: str | None = None
     max_tokens: int = 512
     temperature: float = 1.0
     # JSON chat-template kwargs passed through verifiers' train client to the
@@ -110,6 +116,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
     env_args = json.loads(cli_config.vf_env_args) if cli_config.vf_env_args else {}
+    loss_fn_config = json.loads(cli_config.loss_fn_config) if cli_config.loss_fn_config else None
     dataset_builder = VerifiersRLDatasetBuilder(
         vf_env_id=cli_config.vf_env_id,
         vf_env_args=env_args,
@@ -129,6 +136,11 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         max_tokens=cli_config.max_tokens,
         temperature=cli_config.temperature,
         lora_rank=cli_config.lora_rank,
+        loss_fn=cli_config.loss_fn,
+        loss_fn_config=loss_fn_config,
+        remove_constant_reward_groups=cli_config.remove_constant_reward_groups,
+        compute_post_kl=cli_config.compute_post_kl,
+        load_checkpoint_path=cli_config.load_checkpoint_path,
         kl_penalty_coef=cli_config.kl_penalty_coef,
         num_substeps=cli_config.num_substeps,
         wandb_project=cli_config.wandb_project,
