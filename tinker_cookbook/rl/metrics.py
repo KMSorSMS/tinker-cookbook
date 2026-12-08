@@ -131,9 +131,10 @@ def compute_kl_sample_train(
     ppl_ratio = math.exp(max(-_EXP_CLAMP, min(_EXP_CLAMP, -flat_delta.mean().item())))
     log_ppl_abs_diff = sum(seq_log_ppl_abs_diffs) / num_seqs
 
-    ratio_sq_mean = (ratios**2).mean().item()
-    chi2_token = ratio_sq_mean - 1.0
-    chi2_seq = (sum(s * s for s in seq_geo_ratios) / num_seqs) - 1.0
+    # Non-negative Pearson chi-square divergence E[(r - 1)^2] (never negative on
+    # finite batches or geometric-mean sequence ratios where E[r] != 1).
+    chi2_token = ((ratios - 1.0) ** 2).mean().item()
+    chi2_seq = sum((s - 1.0) ** 2 for s in seq_geo_ratios) / num_seqs
     ratio_sum = ratios.sum().item()
     ratio_sq_sum = (ratios**2).sum().item()
     ess_ratio = (

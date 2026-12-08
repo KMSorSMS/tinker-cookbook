@@ -171,6 +171,23 @@ class TestComputeKlSampleTrainDiagnostics:
         assert 0.0 < m["is/ess_ratio"] < 1.0
         assert m["is/chi2_token"] > 0.0
 
+    def test_chi2_is_always_non_negative_when_mean_ratio_below_one(self) -> None:
+        # Regression: mean(r^2) - 1 can go negative on finite batches or geometric
+        # sequence ratios where E[r] < 1; Pearson E[(r - 1)^2] is strictly >= 0.
+        d = _make_datum(
+            sampling_logprobs=[-0.5, -0.5, -0.5, -0.5],
+            mask=[1.0, 1.0, 1.0, 1.0],
+            advantages=[1.0, 1.0, 1.0, 1.0],
+        )
+        # training logprobs strictly lower than sampling -> ratios < 1 (exp(-0.2) ~= 0.8187)
+        t_lp = torch.tensor([-0.7, -0.7, -0.7, -0.7], dtype=torch.float32)
+        m = compute_kl_sample_train([d], [t_lp])
+        expected = (math.exp(-0.2) - 1.0) ** 2
+        assert m["is/chi2_token"] >= 0.0
+        assert m["is/chi2_seq"] >= 0.0
+        assert m["is/chi2_token"] == pytest.approx(expected, rel=1e-5)
+        assert m["is/chi2_seq"] == pytest.approx(expected, rel=1e-5)
+
     def test_extreme_deltas_stay_finite(self) -> None:
         d = _make_datum(
             sampling_logprobs=[-500.0, -1.0],
@@ -420,6 +437,40 @@ class TestTrajectoryMetricsDiagnostics:
         m = compute_trajectory_metrics([tg], [[]])
         assert m["env/all/frac_truncated"] == pytest.approx(0.5)
         assert m["env/all/num_truncations_max_turn_tokens"] == pytest.approx(1.0)
+
+    def test_single_turn_action_stop_reason_length_emits_frac_truncated(self) -> None:
+        # Regression: single-turn envs finish with episode_done=True and carry
+        # stop_reason="length" / "stop" only on Transition.ac.stop_reason.
+        ob = tinker.ModelInput.from_ints([1, 2])
+        t_trunc = Trajectory(
+            transitions=[
+                Transition(
+                    ob=ob,
+                    ac=TokensWithLogprobs(tokens=[10, 11], maybe_logprobs=[-0.1, -0.2], stop_reason="length"),
+                    reward=0.0,
+                    episode_done=True,
+                )
+            ],
+            final_ob=ob,
+        )
+        t_ok = Trajectory(
+            transitions=[
+                Transition(
+                    ob=ob,
+                    ac=TokensWithLogprobs(tokens=[10, 11], maybe_logprobs=[-0.1, -0.2], stop_reason="stop"),
+                    reward=1.0,
+                    episode_done=True,
+                )
+            ],
+            final_ob=ob,
+        )
+        tg = TrajectoryGroup(
+            trajectories_G=[t_trunc, t_ok, t_ok, t_trunc],
+            final_rewards_G=[0.0, 1.0, 1.0, 0.0],
+            metrics_G=[{}, {}, {}, {}],
+        )
+        m = compute_trajectory_metrics([tg], [[]])
+        assert m["env/all/frac_truncated"] == pytest.approx(0.5)
 
     def test_dr_grpo_length_split_repeat_8gram_idle_turn_and_unique_frac(self) -> None:
         # Group 1 (diverse):

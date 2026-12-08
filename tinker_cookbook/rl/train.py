@@ -332,6 +332,31 @@ def _aggregate_streaming_kl_base_metrics(
 
 
 @trace.scope
+def _compute_substep0_tim_metrics(
+    substep0_data: list[tinker.Datum],
+    substep0_logprobs: list[torch.Tensor],
+) -> dict[str, float]:
+    """Compute pure Train-Inference Mismatch (TIM) on substep 0 before any optimizer step.
+
+    When ``num_substeps > 1``, substeps ``1..K-1`` run on post-update weights, so
+    full-batch ``mismatch_kl/all/mean`` blends numerical TIM with PPO policy shift.
+    Substep 0 always evaluates on the exact rollout weights.
+    """
+    if not substep0_data or len(substep0_data) != len(substep0_logprobs):
+        return {}
+    s0 = compute_kl_sample_train(substep0_data, substep0_logprobs)
+    out: dict[str, float] = {}
+    if "mismatch_kl/all/mean" in s0:
+        out["mismatch_kl/tim_substep0"] = s0["mismatch_kl/all/mean"]
+    if "is/ess_ratio" in s0:
+        out["is/tim_substep0_ess_ratio"] = s0["is/ess_ratio"]
+    if "is/ratio_max" in s0:
+        out["is/tim_substep0_ratio_max"] = s0["is/ratio_max"]
+    if "repro/logprob_exact_match_frac" in s0:
+        out["repro/tim_substep0_exact_match_frac"] = s0["repro/logprob_exact_match_frac"]
+    return out
+
+
 async def train_step(
     data_D: list[tinker.Datum],
     training_client: tinker.TrainingClient,
@@ -437,6 +462,11 @@ async def train_step(
             )
         )
         metrics.update(aggregate_optim_metrics(optim_metrics_list))
+        if len(batches) > 1:
+            n0 = len(batches[0])
+            metrics.update(
+                _compute_substep0_tim_metrics(batches[0], training_logprobs_D[:n0])
+            )
 
     return training_logprobs_D
 
@@ -1689,6 +1719,7 @@ async def do_train_step_streaming_and_get_sampling_client(
     all_optim_metrics: list[dict[str, float] | None] = []
     kl_base_weighted_entries: list[tuple[dict[str, float], int]] = []
     all_wrapped_trajectory_groups: list[WrappedTrajectoryGroup] = []
+    substep0_datum_count: int | None = None
     for i_substep in range(config.num_substeps):
         # Run multiple minibatches per substep
         # Once we have enough trajectories for a minibatch, train on them
@@ -1778,9 +1809,22 @@ async def do_train_step_streaming_and_get_sampling_client(
         async with trace.scope_span(f"train/optim_substep_{i_substep}_consume"):
             optim_result = await optim_future.result_async()
         all_optim_metrics.append(optim_result.metrics)
+        if i_substep == 0:
+            substep0_datum_count = len(all_data_D)
 
     # Aggregate metrics across the entire batch
     metrics.update(_aggregate_streaming_kl_base_metrics(kl_base_weighted_entries))
+    if (
+        config.num_substeps > 1
+        and substep0_datum_count is not None
+        and 0 < substep0_datum_count < len(all_data_D)
+    ):
+        metrics.update(
+            _compute_substep0_tim_metrics(
+                all_data_D[:substep0_datum_count],
+                all_training_logprobs_D[:substep0_datum_count],
+            )
+        )
     metrics.update(
         aggregate_fwd_bwd_metrics(
             all_fwd_bwd_results,

@@ -296,19 +296,29 @@ def _compute_trajectory_metrics(trajectory_groups_P: list[TrajectoryGroup]) -> d
         metrics[k] = total_val / total_turns if total_turns > 0 else 0.0
 
     # Emit frac_truncated cleanly when stop/truncation signals are present
+    # (including per-turn TokensWithLogprobs.stop_reason for single-turn envs).
     has_stop_or_trunc_signal = False
     n_truncated = 0
     for idx, traj in enumerate(flat_trajs_PG):
         ep_m = traj_metrics[idx] if idx < len(traj_metrics) else {}
         ep_dicts = [t.metrics for t in traj.transitions] + ([ep_m] if ep_m else [])
-        if traj.stop_reason is not None or any(
-            k.startswith(STOP_METRIC_PREFIX) or k == "num_truncations_max_turn_tokens"
-            for d in ep_dicts
-            for k in d
+        turn_stop_reasons = [t.ac.stop_reason for t in traj.transitions if t.ac.stop_reason is not None]
+        if (
+            traj.stop_reason is not None
+            or turn_stop_reasons
+            or any(
+                k.startswith(STOP_METRIC_PREFIX) or k == "num_truncations_max_turn_tokens"
+                for d in ep_dicts
+                for k in d
+            )
         ):
             has_stop_or_trunc_signal = True
-        is_trunc = traj.stop_reason in _TRUNCATION_STOP_REASONS or any(
-            float(d[k]) > 0.0 for d in ep_dicts for k in _TRUNCATION_METRIC_KEYS if k in d
+        is_trunc = (
+            traj.stop_reason in _TRUNCATION_STOP_REASONS
+            or any(sr in _TRUNCATION_STOP_REASONS for sr in turn_stop_reasons)
+            or any(
+                float(d[k]) > 0.0 for d in ep_dicts for k in _TRUNCATION_METRIC_KEYS if k in d
+            )
         )
         if is_trunc:
             n_truncated += 1
