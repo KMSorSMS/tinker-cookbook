@@ -1,0 +1,114 @@
+# ==============================================================================
+# alidev1 纯 CPU 多环境工作台模板（Tinker 客户端 + 隔离 Dashboard + 开发/单测）
+# ==============================================================================
+# 适用场景（0 GPU 占用，同机 hostNetwork 直连 127.0.0.1 GPU 服务）：
+#   1. 跑 Tinker / Verifiers RL 客户端与评测脚本（py-tinker / 默认 python）
+#   2. 常驻运行 Prime-RL Dashboard（rl-dashboard / py-dashboard，独立隔离 venv）
+#   3. 改代码、Git 操作、跑 CPU 单元测试（含 CUDA compat 库）
+#
+# CLI 快速启动示例：
+#   dp config launch yzwliam-miles-cpu --cluster alidev1 \
+#     --node node171 --set NAME=cpu-dev
+#
+# 容器内双 Python 环境彻底隔离（同一 DevPod 内互不污染）：
+#   - py-tinker / 默认 python : /opt/sglang/bin/python + Tinker/Miles/Verifiers/.py-deps
+#   - py-dashboard            : env -u PYTHONPATH + NFS 独立 .venvs/dashboard（仅 fastapi/uvicorn/orjson）
+#   - rl-dashboard [port]     : 用隔离环境一键启动 Prime-RL Dashboard（默认 7788）
+# ==============================================================================
+apiVersion: devpod.io/v1alpha1
+kind: DevPod
+metadata:
+  name: ${NAME}
+spec:
+  home: none
+  owner: ${OWNER}
+  pod:
+    metadata: {}
+    spec:
+      containers:
+      - command:
+        - bash
+        - -c
+        - |
+          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
+          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
+          cat > /etc/profile.d/99-miles-cpu.sh <<PROF
+          export PATH=/opt/sglang/bin:\$PATH
+          export PYTHONPATH=$TINKER_PP
+          export LD_LIBRARY_PATH=/usr/local/cuda-13.0/compat:\$LD_LIBRARY_PATH
+          export HF_HUB_OFFLINE=1
+          export TRANSFORMERS_OFFLINE=1
+          PROF
+          cat > /usr/local/bin/py-tinker <<'EOF'
+          #!/usr/bin/env bash
+          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
+          export PYTHONPATH="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
+          exec /opt/sglang/bin/python "$@"
+          EOF
+          cat > /usr/local/bin/py-dashboard <<'EOF'
+          #!/usr/bin/env bash
+          exec env -u PYTHONPATH /mnt/devpod-home/yzwliam/rl-prj/.venvs/dashboard/bin/python "$@"
+          EOF
+          cat > /usr/local/bin/rl-dashboard <<'EOF'
+          #!/usr/bin/env bash
+          PORT="$1"
+          [ -z "$PORT" ] && PORT="7788"
+          RUNS="$2"
+          [ -z "$RUNS" ] && RUNS="/mnt/devpod-home/yzwliam/rl-prj/runs"
+          exec /usr/local/bin/py-dashboard -u /mnt/devpod-home/yzwliam/rl-prj/prime-rl/scripts/start_dashboard.py --runs-dir "$RUNS" --port "$PORT"
+          EOF
+          chmod +x /usr/local/bin/py-tinker /usr/local/bin/py-dashboard /usr/local/bin/rl-dashboard
+          git config --global user.name "yzwliam"
+          git config --global user.email "yzwliam@126.com"
+          exec sleep infinity
+        env:
+        - name: PATH
+          value: /opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        - name: NVIDIA_VISIBLE_DEVICES
+          value: void
+        - name: PYTHONPATH
+          value: /mnt/devpod-home/yzwliam/rl-prj/miles-full-ft:/mnt/devpod-home/yzwliam/rl-prj/tinker-cookbook:/mnt/devpod-home/yzwliam/rl-prj/verifiers:/mnt/devpod-home/yzwliam/rl-prj/verifiers-agentenv:/mnt/devpod-home/yzwliam/rl-prj/.py-deps:/root/Megatron-LM
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda-13.0/compat
+        - name: HF_HUB_OFFLINE
+          value: "1"
+        - name: TRANSFORMERS_OFFLINE
+          value: "1"
+        image: ${IMAGE:-registry-local.approaching-ai.com:31024/docker.io/radixark/miles:latest}
+        imagePullPolicy: IfNotPresent
+        name: cpu-dev
+        resources:
+          limits:
+            cpu: "${CPU:-16}"
+            memory: ${MEMORY:-64Gi}
+          requests:
+            cpu: "${CPU:-16}"
+            memory: ${MEMORY:-64Gi}
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: shm
+        - mountPath: /mnt
+          mountPropagation: HostToContainer
+          name: mnt
+        - mountPath: /models
+          mountPropagation: HostToContainer
+          name: models
+          readOnly: true
+      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: true
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE}
+      volumes:
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi
+        name: shm
+      - hostPath:
+          path: /mnt
+          type: Directory
+        name: mnt
+      - hostPath:
+          path: /data/models
+          type: DirectoryOrCreate
+        name: models
+  running: true

@@ -1,0 +1,131 @@
+# ==============================================================================
+# alidev1 8×H20 Miles + SGLang + Megatron RL/SFT 单机标准模板
+# ==============================================================================
+# 适用集群：alidev1（NVIDIA H20 × 8，amd64，eRDMA）
+# 使用前准备：
+#   1. 先在「节点预约」预约一台 alidev1 纯 worker 节点（node169、node171-node176；
+#      注意避开 node170，其带有 control-plane/etcd 污点无法调度普通容器）。
+#   2. CLI 快速启动示例：
+#      dp config launch yzwliam-miles-h20-8gpu --cluster alidev1 \
+#        --node node171 --set NAME=rl-exp1
+#
+# 容器内双 Python 环境隔离（开箱即用，无需手动 export）：
+#   - 默认 python / py-tinker : /opt/sglang/bin/python + Tinker/Miles/Verifiers/Megatron
+#   - py-dashboard            : 独立隔离 venv（.venvs/dashboard，清空 PYTHONPATH）
+#   - rl-dashboard [port]     : 用隔离环境一键启动 Prime-RL Dashboard（默认 7788）
+#
+# 存储分工规范：
+#   - 代码 / 数据集 / runs 日志 / .venvs -> /mnt/devpod-home/<用户名>（跨机 NFS）
+#   - 大模型权重 / Full-FT Checkpoint    -> /models（本机 5T NVMe，切勿塞进 NFS）
+# ==============================================================================
+apiVersion: devpod.io/v1alpha1
+kind: DevPod
+metadata:
+  name: ${NAME}
+spec:
+  # 务必保持 home: none，避免平台将 NFS 挂到 /root 覆盖镜像自带的 /root/Megatron-LM
+  home: none
+  owner: ${OWNER}
+  pod:
+    metadata: {}
+    spec:
+      containers:
+      - command:
+        - bash
+        - -c
+        - |
+          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
+          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
+          cat > /etc/profile.d/99-miles-rl.sh <<PROF
+          export PATH=/opt/sglang/bin:\$PATH
+          export PYTHONPATH=$TINKER_PP
+          export MASTER_ADDR=127.0.0.1
+          export CUDA_DEVICE_MAX_CONNECTIONS=1
+          export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+          export HF_HUB_OFFLINE=1
+          export TRANSFORMERS_OFFLINE=1
+          PROF
+          cat > /usr/local/bin/py-tinker <<'EOF'
+          #!/usr/bin/env bash
+          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
+          export PYTHONPATH="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
+          exec /opt/sglang/bin/python "$@"
+          EOF
+          cat > /usr/local/bin/py-dashboard <<'EOF'
+          #!/usr/bin/env bash
+          exec env -u PYTHONPATH /mnt/devpod-home/yzwliam/rl-prj/.venvs/dashboard/bin/python "$@"
+          EOF
+          cat > /usr/local/bin/rl-dashboard <<'EOF'
+          #!/usr/bin/env bash
+          PORT="$1"
+          [ -z "$PORT" ] && PORT="7788"
+          RUNS="$2"
+          [ -z "$RUNS" ] && RUNS="/mnt/devpod-home/yzwliam/rl-prj/runs"
+          exec /usr/local/bin/py-dashboard -u /mnt/devpod-home/yzwliam/rl-prj/prime-rl/scripts/start_dashboard.py --runs-dir "$RUNS" --port "$PORT"
+          EOF
+          chmod +x /usr/local/bin/py-tinker /usr/local/bin/py-dashboard /usr/local/bin/rl-dashboard
+          git config --global user.name "yzwliam"
+          git config --global user.email "yzwliam@126.com"
+          exec sleep infinity
+        env:
+        - name: PATH
+          value: /opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        - name: PYTHONPATH
+          value: /mnt/devpod-home/yzwliam/rl-prj/miles-full-ft:/mnt/devpod-home/yzwliam/rl-prj/tinker-cookbook:/mnt/devpod-home/yzwliam/rl-prj/verifiers:/mnt/devpod-home/yzwliam/rl-prj/verifiers-agentenv:/mnt/devpod-home/yzwliam/rl-prj/.py-deps:/root/Megatron-LM
+        - name: MASTER_ADDR
+          value: "127.0.0.1"
+        - name: CUDA_DEVICE_MAX_CONNECTIONS
+          value: "1"
+        - name: PYTORCH_CUDA_ALLOC_CONF
+          value: expandable_segments:True
+        - name: HF_HUB_OFFLINE
+          value: "1"
+        - name: TRANSFORMERS_OFFLINE
+          value: "1"
+        image: ${IMAGE:-registry-local.approaching-ai.com:31024/docker.io/radixark/miles:latest}
+        imagePullPolicy: IfNotPresent
+        name: miles
+        resources:
+          limits:
+            nvidia.com/gpu: "8"
+          requests:
+            nvidia.com/gpu: "8"
+        securityContext:
+          capabilities:
+            add:
+            - IPC_LOCK
+            - SYS_RESOURCE
+          privileged: true
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: shm
+        - mountPath: /dev/infiniband
+          name: infiniband
+        - mountPath: /mnt
+          mountPropagation: HostToContainer
+          name: mnt
+        - mountPath: /models
+          mountPropagation: HostToContainer
+          name: models
+      dnsPolicy: ClusterFirstWithHostNet
+      hostNetwork: true
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE}
+      volumes:
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 128Gi
+        name: shm
+      - hostPath:
+          path: /dev/infiniband
+          type: DirectoryOrCreate
+        name: infiniband
+      - hostPath:
+          path: /mnt
+          type: Directory
+        name: mnt
+      - hostPath:
+          path: /data/models
+          type: DirectoryOrCreate
+        name: models
+  running: true
