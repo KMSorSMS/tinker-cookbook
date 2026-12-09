@@ -384,13 +384,14 @@ async def incorporate_kl_penalty(
     if float(total_mask) <= 0.0:
         return {}
     avg_logp_diff = sum(diff.sum() for diff in logprob_diffs) / total_mask
-    for i, datum in enumerate(data_D):
-        kl_advantages = kl_penalty_coef * float_masks[i] * (avg_logp_diff - logprob_diffs[i])
-        if kl_discount_factor > 0:
-            kl_advantages = discounted_future_sum_vectorized(kl_advantages, kl_discount_factor)
-        datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_torch(
-            datum.loss_fn_inputs["advantages"].to_torch() + kl_advantages
-        )
+    if kl_penalty_coef > 0.0:
+        for i, datum in enumerate(data_D):
+            kl_advantages = kl_penalty_coef * float_masks[i] * (avg_logp_diff - logprob_diffs[i])
+            if kl_discount_factor > 0:
+                kl_advantages = discounted_future_sum_vectorized(kl_advantages, kl_discount_factor)
+            datum.loss_fn_inputs["advantages"] = tinker.TensorData.from_torch(
+                datum.loss_fn_inputs["advantages"].to_torch() + kl_advantages
+            )
 
     # Also compute k2 and Schulman k3 over masked action tokens.
     # For y ~ pi_sample and d = logp_sample - logp_base, log(pi_base / pi_sample) = -d,
@@ -748,6 +749,9 @@ def compute_batch_token_metrics(data_D: Sequence[tinker.Datum]) -> dict[str, flo
         "batch/action_tokens": float(action_tokens),
         "batch/active_action_tokens": float(active_action_tokens),
         "batch/action_token_frac": (action_tokens / total_tokens) if total_tokens > 0 else 0.0,
+        "batch/active_action_token_frac": (
+            (active_action_tokens / action_tokens) if action_tokens > 0 else 0.0
+        ),
     }
 
 

@@ -745,6 +745,7 @@ class TestReproBatchPerfAndVerifiersTags:
         assert bm["batch/action_tokens"] == 4.0
         assert bm["batch/active_action_tokens"] == 3.0
         assert bm["batch/action_token_frac"] == pytest.approx(0.8)
+        assert bm["batch/active_action_token_frac"] == pytest.approx(0.75)
 
         combined = {
             **bm,
@@ -874,6 +875,8 @@ class TestAdversarialEdgeCasesAndWireIntegration:
             "adam_g2v_ratio": 0.9,
             "adam_rms_update": 0.15,
             "adam_eps_dom_frac": 0.02,
+            "update_norm": 0.005,
+            "update_to_weight_ratio": 1e-4,
             "lora_b_over_a_norm_ratio": 0.35,
             "lora_effective_rank_util": 0.85,
             "lora_stable_rank": 6.8,
@@ -889,6 +892,8 @@ class TestAdversarialEdgeCasesAndWireIntegration:
             "optim/adam_g2v_ratio",
             "optim/adam_rms_update",
             "optim/adam_eps_dom_frac",
+            "optim/update_norm",
+            "optim/update_to_weight_ratio",
             "optim/lora_b_over_a_norm_ratio",
             "optim/lora_effective_rank_util",
             "optim/lora_stable_rank",
@@ -896,3 +901,18 @@ class TestAdversarialEdgeCasesAndWireIntegration:
         assert set(agg) == expected_keys
         assert all(math.isfinite(v) for v in agg.values())
         json.dumps(agg, allow_nan=False)
+
+    def test_incorporate_kl_penalty_zero_coef_is_monitor_only(self) -> None:
+        d = _make_datum([-1.0, -2.0, -0.5], [0.0, 1.0, 1.0], [0.0, 0.75, -0.25])
+        adv_before = d.loss_fn_inputs["advantages"].to_torch().clone()
+
+        class _FakeBaseClient:
+            async def compute_logprobs_async(self, seq_input: Any) -> list[float]:
+                return [0.0, -1.0, -2.5, -0.1]
+
+        res = asyncio.run(
+            incorporate_kl_penalty([d], _FakeBaseClient(), kl_penalty_coef=0.0, kl_discount_factor=0.0)
+        )
+        assert torch.equal(d.loss_fn_inputs["advantages"].to_torch(), adv_before)
+        assert "kl_policy_base" in res
+        assert res["kl_policy_base_k3"] >= 0.0

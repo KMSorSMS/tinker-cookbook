@@ -619,6 +619,11 @@ class Config:
     temperature: float = 1.0
     # Compute extra post-update KL metrics (adds overhead).
     compute_post_kl: bool = False
+    # Periodic post-update KL cadence (0 = disabled unless compute_post_kl=True).
+    compute_post_kl_every: int = 0
+    # Periodic monitor-only KL against base model without altering advantages
+    # (0 = disabled; requires kl_reference_config or base_model on LoRA/ref server).
+    kl_base_monitor_every: int = 0
     # Remove groups where all trajectories have identical reward.
     remove_constant_reward_groups: bool = False
     # Tolerance for errors during rollouts (container crashes, sandbox flakes, etc.).
@@ -1550,6 +1555,7 @@ async def prepare_minibatch(
     kl_reference_client: tinker.SamplingClient | None,
     kl_penalty_coef: float,
     kl_discount_factor: float,
+    monitor_kl_base: bool = False,
 ) -> tuple[list[tinker.Datum], dict[str, Any]]:
     """Convert trajectory groups into training data with computed advantages.
 
@@ -1589,16 +1595,21 @@ async def prepare_minibatch(
         advantages_P = compute_advantages(trajectory_groups_P)
         data_D, _metadata_D = assemble_training_data(trajectory_groups_P, advantages_P)
 
-    # Incorporate KL penalty if configured
-    if kl_penalty_coef > 0 and kl_reference_client is not None:
+    # Incorporate KL penalty (or monitor-only KL vs base when kl_penalty_coef == 0)
+    if (kl_penalty_coef > 0 or monitor_kl_base) and kl_reference_client is not None:
         async with trace.scope_span("kl_vs_base"):
-            kl_penalty_metrics = await incorporate_kl_penalty(
-                data_D,
-                kl_reference_client,
-                kl_penalty_coef,
-                kl_discount_factor,
-            )
-        metrics.update(kl_penalty_metrics)
+            try:
+                kl_penalty_metrics = await incorporate_kl_penalty(
+                    data_D,
+                    kl_reference_client,
+                    kl_penalty_coef,
+                    kl_discount_factor,
+                )
+                metrics.update(kl_penalty_metrics)
+            except Exception as exc:
+                if kl_penalty_coef > 0:
+                    raise
+                logger.warning("Monitor-only kl_vs_base skipped (backend unsupported): %s", exc)
 
     return data_D, metrics
 
@@ -1766,6 +1777,9 @@ async def do_train_step_streaming_and_get_sampling_client(
                 kl_reference_client,
                 kl_penalty_coef=config.kl_penalty_coef,
                 kl_discount_factor=config.kl_discount_factor,
+                monitor_kl_base=(
+                    config.kl_base_monitor_every > 0 and i_batch % config.kl_base_monitor_every == 0
+                ),
             )
             mb_action_tokens = _count_action_tokens(data_D)
             kl_base_mb = {
@@ -1869,7 +1883,8 @@ async def do_train_step_streaming_and_get_sampling_client(
         i_batch + 1,
         all_data_D,
         all_training_logprobs_D,
-        config.compute_post_kl,
+        config.compute_post_kl
+        or (config.compute_post_kl_every > 0 and i_batch % config.compute_post_kl_every == 0),
         training_entropies_D=(
             all_training_entropies_D if all_have_entropies and all_training_entropies_D else None
         ),
@@ -1928,6 +1943,9 @@ async def do_train_step_and_get_sampling_client(
         kl_reference_client,
         kl_penalty_coef=config.kl_penalty_coef,
         kl_discount_factor=config.kl_discount_factor,
+        monitor_kl_base=(
+            config.kl_base_monitor_every > 0 and i_batch % config.kl_base_monitor_every == 0
+        ),
     )
     metrics.update(prepare_minibatch_metrics)
     metrics.update(compute_batch_token_metrics(data_D))
@@ -1957,7 +1975,8 @@ async def do_train_step_and_get_sampling_client(
         i_batch + 1,
         data_D,
         training_logprobs_D,
-        config.compute_post_kl,
+        config.compute_post_kl
+        or (config.compute_post_kl_every > 0 and i_batch % config.compute_post_kl_every == 0),
         training_entropies_D=(training_entropies_D or None),
         loss_fn=config.loss_fn,
         loss_fn_config=config.effective_loss_fn_config(),
@@ -2040,6 +2059,7 @@ async def do_sync_training(
         tape_reader is None
         or (bool(evaluators) and config.eval_every > 0)
         or config.compute_post_kl
+        or config.compute_post_kl_every > 0
     )
     sampling_client: tinker.SamplingClient | None = None
     if needs_sampling_client:
@@ -2456,7 +2476,7 @@ async def main(
     end_batch = min(config.max_steps, num_batches) if config.max_steps is not None else num_batches
     logger.info(f"Will train on {end_batch} batches")
 
-    # Create KL reference client once if KL penalty is enabled
+    # Create KL reference client once if KL penalty or monitor-only base KL is enabled
     if config.kl_penalty_coef > 0:
         if config.kl_reference_config is None:
             raise ConfigurationError(
@@ -2466,6 +2486,20 @@ async def main(
             base_model=config.kl_reference_config.base_model,
             model_path=config.kl_reference_config.load_checkpoint_path,
         )
+    elif config.kl_base_monitor_every > 0:
+        try:
+            if config.kl_reference_config is not None:
+                kl_reference_client = service_client.create_sampling_client(
+                    base_model=config.kl_reference_config.base_model,
+                    model_path=config.kl_reference_config.load_checkpoint_path,
+                )
+            else:
+                kl_reference_client = service_client.create_sampling_client(
+                    base_model=config.model_name
+                )
+        except Exception as exc:
+            logger.warning("Could not initialize monitor-only kl_reference_client: %s", exc)
+            kl_reference_client = None
     else:
         kl_reference_client = None
 
