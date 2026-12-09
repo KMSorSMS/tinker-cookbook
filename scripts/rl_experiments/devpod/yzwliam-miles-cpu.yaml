@@ -1,19 +1,16 @@
 # ==============================================================================
-# alidev1 纯 CPU 多环境工作台模板（Tinker 客户端 + 隔离 Dashboard + 开发/单测）
+# 0-GPU 多环境 CPU 工作台通用解耦模板（Tinker 客户端 + 隔离 Dashboard + 开发）
 # ==============================================================================
-# 适用场景（0 GPU 占用，同机 hostNetwork 直连 127.0.0.1 GPU 服务）：
-#   1. 跑 Tinker / Verifiers RL 客户端与评测脚本（py-tinker / 默认 python）
-#   2. 常驻运行 Prime-RL Dashboard（rl-dashboard / py-dashboard，独立隔离 venv）
-#   3. 改代码、Git 操作、跑 CPU 单元测试（含 CUDA compat 库）
+# 设计原则：
+#   1. 容器内路径标准化（/models、/opt/venvs/{dashboard,tinker}、$RL_ROOT、$RUNS_DIR），
+#      宿主机挂载路径与集群目录全部参数化（alidev1 默认开箱即用，换集群只需改变量）。
+#   2. 双 Python 虚拟环境全部建在容器本地 /opt/venvs/，彻底解耦机器与 NFS：
+#      - /opt/venvs/tinker    : --system-site-packages 复用镜像 torch/transformers + 独立装 tinker/chz 等
+#      - /opt/venvs/dashboard : 纯净独立 venv（env -u PYTHONPATH，绝不与实验依赖冲突）
+#      支持标准 `source /opt/venvs/{tinker,dashboard}/bin/activate` 或快捷命令 `py-tinker` / `rl-dashboard`。
 #
-# CLI 快速启动示例：
-#   dp config launch yzwliam-miles-cpu --cluster alidev1 \
-#     --node node171 --set NAME=cpu-dev
-#
-# 容器内双 Python 环境彻底隔离（同一 DevPod 内互不污染）：
-#   - py-tinker / 默认 python : /opt/sglang/bin/python + Tinker/Miles/Verifiers/.py-deps
-#   - py-dashboard            : env -u PYTHONPATH + NFS 独立 .venvs/dashboard（仅 fastapi/uvicorn/orjson）
-#   - rl-dashboard [port]     : 用隔离环境一键启动 Prime-RL Dashboard（默认 7788）
+# CLI 启动示例：
+#   dp config launch yzwliam-miles-cpu --cluster alidev1 --node node171 --set NAME=rl-cpu
 # ==============================================================================
 apiVersion: devpod.io/v1alpha1
 kind: DevPod
@@ -30,44 +27,109 @@ spec:
         - bash
         - -c
         - |
-          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
-          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
+          set -e
+          RL_ROOT="$RL_ROOT_CFG"
+          [ -z "$RL_ROOT" ] && RL_ROOT="/mnt/devpod-home/$DEVPOD_OWNER/rl-prj"
+          RUNS_DIR="$RUNS_DIR_CFG"
+          [ -z "$RUNS_DIR" ] && RUNS_DIR="$RL_ROOT/runs"
+          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:/root/Megatron-LM"
+
           cat > /etc/profile.d/99-miles-cpu.sh <<PROF
-          export PATH=/opt/sglang/bin:\$PATH
-          export PYTHONPATH=$TINKER_PP
+          export PATH=/opt/venvs/tinker/bin:/opt/sglang/bin:\$PATH
+          export RL_ROOT="$RL_ROOT"
+          export RUNS_DIR="$RUNS_DIR"
+          export MODELS_DIR="/models"
+          export PYTHONPATH="$TINKER_PP"
           export LD_LIBRARY_PATH=/usr/local/cuda-13.0/compat:\$LD_LIBRARY_PATH
           export HF_HUB_OFFLINE=1
           export TRANSFORMERS_OFFLINE=1
           PROF
-          cat > /usr/local/bin/py-tinker <<'EOF'
+
+          cat > /usr/local/bin/bootstrap-rl-venvs <<'BOOT'
           #!/usr/bin/env bash
-          RL_ROOT="/mnt/devpod-home/yzwliam/rl-prj"
-          export PYTHONPATH="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:$RL_ROOT/.py-deps:/root/Megatron-LM"
-          exec /opt/sglang/bin/python "$@"
+          set -euo pipefail
+          mkdir -p /opt/venvs
+          IDX="$PIP_INDEX_URL"
+          [ -z "$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
+
+          if [ ! -f /opt/venvs/.dashboard.ready ]; then
+            echo "[bootstrap] creating isolated /opt/venvs/dashboard ..."
+            /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/dashboard
+            /usr/local/bin/uv pip install --python /opt/venvs/dashboard/bin/python --index-url "$IDX" \
+              fastapi uvicorn orjson numpy pyzstd setproctitle psutil rich tokenizers tomli-w
+            touch /opt/venvs/.dashboard.ready
+            echo "[bootstrap] /opt/venvs/dashboard READY"
+          fi
+
+          if [ ! -f /opt/venvs/.tinker.ready ]; then
+            echo "[bootstrap] creating /opt/venvs/tinker (inheriting /opt/sglang with zero shadowing) ..."
+            /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/tinker
+            SGL_SITE=$(/opt/sglang/bin/python -c "import site; print(site.getsitepackages()[0])")
+            TINKER_SITE=$(/opt/venvs/tinker/bin/python -c "import site; print(site.getsitepackages()[0])")
+            echo "$SGL_SITE" > "$TINKER_SITE/zz_sglang_base.pth"
+            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" --no-deps \
+              tinker==0.36.0 tml-renderers==0.5.0 chz==0.4.0 blobfile==3.3.0 lxml pycryptodomex pyqwest==0.15.0 pyzstd setproctitle termcolor tiktoken backports.zstd
+            touch /opt/venvs/.tinker.ready
+            echo "[bootstrap] /opt/venvs/tinker READY"
+          fi
+          BOOT
+
+          cat > /usr/local/bin/py-tinker <<EOF
+          #!/usr/bin/env bash
+          if [ ! -f /opt/venvs/.tinker.ready ]; then
+            echo "[py-tinker] waiting for /opt/venvs/tinker bootstrap (/opt/venvs/.bootstrap.log)..." >&2
+            for _ in \$(seq 1 180); do
+              [ -f /opt/venvs/.tinker.ready ] && break
+              sleep 1
+            done
+          fi
+          export RL_ROOT="$RL_ROOT"
+          export RUNS_DIR="$RUNS_DIR"
+          export MODELS_DIR="/models"
+          export PYTHONPATH="$TINKER_PP"
+          exec /opt/venvs/tinker/bin/python "\$@"
           EOF
+
           cat > /usr/local/bin/py-dashboard <<'EOF'
           #!/usr/bin/env bash
-          exec env -u PYTHONPATH /mnt/devpod-home/yzwliam/rl-prj/.venvs/dashboard/bin/python "$@"
+          if [ ! -f /opt/venvs/.dashboard.ready ]; then
+            echo "[py-dashboard] waiting for /opt/venvs/dashboard bootstrap (/opt/venvs/.bootstrap.log)..." >&2
+            for _ in $(seq 1 180); do
+              [ -f /opt/venvs/.dashboard.ready ] && break
+              sleep 1
+            done
+          fi
+          exec env -u PYTHONPATH /opt/venvs/dashboard/bin/python "$@"
           EOF
-          cat > /usr/local/bin/rl-dashboard <<'EOF'
+
+          cat > /usr/local/bin/rl-dashboard <<EOF
           #!/usr/bin/env bash
-          PORT="$1"
-          [ -z "$PORT" ] && PORT="7788"
-          RUNS="$2"
-          [ -z "$RUNS" ] && RUNS="/mnt/devpod-home/yzwliam/rl-prj/runs"
-          exec /usr/local/bin/py-dashboard -u /mnt/devpod-home/yzwliam/rl-prj/prime-rl/scripts/start_dashboard.py --runs-dir "$RUNS" --port "$PORT"
+          PORT="\$1"
+          [ -z "\$PORT" ] && PORT="7788"
+          RUNS="\$2"
+          [ -z "\$RUNS" ] && RUNS="$RUNS_DIR"
+          exec /usr/local/bin/py-dashboard -u "$RL_ROOT/prime-rl/scripts/start_dashboard.py" --runs-dir "\$RUNS" --port "\$PORT"
           EOF
-          chmod +x /usr/local/bin/py-tinker /usr/local/bin/py-dashboard /usr/local/bin/rl-dashboard
-          git config --global user.name "yzwliam"
-          git config --global user.email "yzwliam@126.com"
+
+          chmod +x /usr/local/bin/bootstrap-rl-venvs /usr/local/bin/py-tinker /usr/local/bin/py-dashboard /usr/local/bin/rl-dashboard
+          mkdir -p /opt/venvs
+          /usr/local/bin/bootstrap-rl-venvs > /opt/venvs/.bootstrap.log 2>&1 &
           exec sleep infinity
         env:
         - name: PATH
-          value: /opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          value: /opt/venvs/tinker/bin:/opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         - name: NVIDIA_VISIBLE_DEVICES
           value: void
-        - name: PYTHONPATH
-          value: /mnt/devpod-home/yzwliam/rl-prj/miles-full-ft:/mnt/devpod-home/yzwliam/rl-prj/tinker-cookbook:/mnt/devpod-home/yzwliam/rl-prj/verifiers:/mnt/devpod-home/yzwliam/rl-prj/verifiers-agentenv:/mnt/devpod-home/yzwliam/rl-prj/.py-deps:/root/Megatron-LM
+        - name: DEVPOD_OWNER
+          value: ${OWNER}
+        - name: RL_ROOT_CFG
+          value: "${RL_ROOT:-}"
+        - name: RUNS_DIR_CFG
+          value: "${RUNS_DIR:-}"
+        - name: MODELS_DIR
+          value: /models
+        - name: PIP_INDEX_URL
+          value: "${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
         - name: LD_LIBRARY_PATH
           value: /usr/local/cuda-13.0/compat
         - name: HF_HUB_OFFLINE
@@ -89,7 +151,7 @@ spec:
           name: shm
         - mountPath: /mnt
           mountPropagation: HostToContainer
-          name: mnt
+          name: shared
         - mountPath: /models
           mountPropagation: HostToContainer
           name: models
@@ -104,11 +166,11 @@ spec:
           sizeLimit: 16Gi
         name: shm
       - hostPath:
-          path: /mnt
+          path: ${SHARED_HOST_PATH:-/mnt}
           type: Directory
-        name: mnt
+        name: shared
       - hostPath:
-          path: /data/models
+          path: ${MODELS_HOST_PATH:-/data/models}
           type: DirectoryOrCreate
         name: models
   running: true
