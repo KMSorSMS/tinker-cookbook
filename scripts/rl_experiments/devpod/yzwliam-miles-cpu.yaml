@@ -29,9 +29,13 @@ spec:
         - |
           set -e
           RL_ROOT="$RL_ROOT_CFG"
-          [ -z "$RL_ROOT" ] && RL_ROOT="/mnt/devpod-home/$DEVPOD_OWNER/rl-prj"
+          if [ -z "$RL_ROOT" ] || [ "$RL_ROOT" = "auto" ]; then
+            RL_ROOT="/mnt/devpod-home/$DEVPOD_OWNER/rl-prj"
+          fi
           RUNS_DIR="$RUNS_DIR_CFG"
-          [ -z "$RUNS_DIR" ] && RUNS_DIR="$RL_ROOT/runs"
+          if [ -z "$RUNS_DIR" ] || [ "$RUNS_DIR" = "auto" ]; then
+            RUNS_DIR="$RL_ROOT/runs"
+          fi
           TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:/root/Megatron-LM"
 
           cat > /etc/profile.d/99-miles-cpu.sh <<PROF
@@ -123,9 +127,9 @@ spec:
         - name: DEVPOD_OWNER
           value: ${OWNER}
         - name: RL_ROOT_CFG
-          value: "${RL_ROOT:-}"
+          value: "${RL_ROOT:-auto}"
         - name: RUNS_DIR_CFG
-          value: "${RUNS_DIR:-}"
+          value: "${RUNS_DIR:-auto}"
         - name: MODELS_DIR
           value: /models
         - name: PIP_INDEX_URL
