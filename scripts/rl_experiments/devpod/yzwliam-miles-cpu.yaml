@@ -59,7 +59,7 @@ spec:
           TINKER_PP="$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv"
 
           cat > /etc/profile.d/99-miles-cpu.sh <<PROF
-          export PATH=/opt/venvs/tinker/bin:/usr/local/bin:\$PATH
+          export PATH=/opt/venvs/tinker/bin:$RL_ROOT/tools/agentenv:/usr/local/bin:\$PATH
           export RL_ROOT="$RL_ROOT"
           export RUNS_DIR="$RUNS_DIR"
           export MODELS_DIR="/models"
@@ -68,41 +68,49 @@ spec:
           export TRANSFORMERS_OFFLINE=1
           PROF
 
-          cat > /usr/local/bin/bootstrap-rl-venvs <<'BOOT'
+          cat > /usr/local/bin/bootstrap-rl-venvs <<BOOT
           #!/usr/bin/env bash
           set -euo pipefail
+          RL_ROOT="$RL_ROOT"
           mkdir -p /opt/venvs
-          IDX="$PIP_INDEX_URL"
-          [ -z "$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
+          IDX="\$PIP_INDEX_URL"
+          [ -z "\$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
 
           if [ ! -f /opt/venvs/.dashboard.ready ]; then
             echo "[bootstrap] creating standalone /opt/venvs/dashboard ..."
             /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/dashboard
-            /usr/local/bin/uv pip install --python /opt/venvs/dashboard/bin/python --index-url "$IDX" \
+            /usr/local/bin/uv pip install --python /opt/venvs/dashboard/bin/python --index-url "\$IDX" \
               fastapi uvicorn orjson numpy pyzstd setproctitle psutil rich tokenizers tomli-w
             touch /opt/venvs/.dashboard.ready
             echo "[bootstrap] /opt/venvs/dashboard READY"
           fi
 
           if [ ! -f /opt/venvs/.tinker.ready ]; then
-            echo "[bootstrap] creating standalone /opt/venvs/tinker (CPU torch + full client deps) ..."
+            echo "[bootstrap] creating standalone /opt/venvs/tinker (CPU torch + full client & SETA AgentENV deps) ..."
             /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/tinker
             /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python \
               --index-url https://mirrors.aliyun.com/pytorch-wheels/cpu/ \
-              --extra-index-url "$IDX" \
+              --extra-index-url "\$IDX" \
               --index-strategy unsafe-best-match \
               "torch>=2.10" \
             || /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python \
               --index-url https://download.pytorch.org/whl/cpu \
-              --extra-index-url "$IDX" \
+              --extra-index-url "\$IDX" \
               --index-strategy unsafe-best-match \
               "torch>=2.10"
-            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" \
+            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "\$IDX" \
               "tinker==0.36.0" "tml-renderers==0.5.0" "chz>=0.4.0" \
               "transformers>=4.57.6,<=5.5.4" "datasets>=2.14.0" "aiohttp>=3.9.0" \
               "blobfile>=3.0.0" "cloudpickle>=3.0.0" "pillow>=10.0.0" "pydantic>=2.0.0" \
               "rich>=13.0.0" "safetensors>=0.4.0" "termcolor>=2.0.0" "tiktoken>=0.12.0" \
               "tqdm>=4.60.0" sympy pyarrow pytest pytest-asyncio
+            if [ -d "\$RL_ROOT/verifiers" ] && [ -d "\$RL_ROOT/verifiers-agentenv" ]; then
+              /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python \
+                --index-url "\$IDX" \
+                --extra-index-url https://mirrors.aliyun.com/pytorch-wheels/cpu/ \
+                --index-strategy unsafe-best-match \
+                -e "\$RL_ROOT/verifiers[harbor]" -e "\$RL_ROOT/verifiers-agentenv"
+            fi
             touch /opt/venvs/.tinker.ready
             echo "[bootstrap] /opt/venvs/tinker READY"
           fi
@@ -117,6 +125,7 @@ spec:
               sleep 1
             done
           fi
+          export PATH="/opt/venvs/tinker/bin:$RL_ROOT/tools/agentenv:\$PATH"
           export RL_ROOT="$RL_ROOT"
           export RUNS_DIR="$RUNS_DIR"
           export MODELS_DIR="/models"

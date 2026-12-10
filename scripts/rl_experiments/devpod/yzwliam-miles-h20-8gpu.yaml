@@ -69,6 +69,7 @@ spec:
           export MODELS_DIR="/models"
           export PYTHONPATH="$SERVER_PP"
           export MASTER_ADDR=127.0.0.1
+          export MALLOC_ARENA_MAX=2
           export CUDA_DEVICE_MAX_CONNECTIONS=1
           export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
           export HF_HUB_OFFLINE=1
@@ -122,6 +123,8 @@ spec:
           value: "${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
         - name: MASTER_ADDR
           value: "127.0.0.1"
+        - name: MALLOC_ARENA_MAX
+          value: "2"
         - name: CUDA_DEVICE_MAX_CONNECTIONS
           value: "1"
         - name: PYTORCH_CUDA_ALLOC_CONF
