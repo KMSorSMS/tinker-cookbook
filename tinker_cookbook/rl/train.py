@@ -8,6 +8,7 @@ import asyncio
 import io
 import logging
 import math
+import os
 import re
 import time
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
@@ -2343,6 +2344,7 @@ async def main(
     if config.save_run_fingerprint:
         write_run_fingerprint(
             config.log_path,
+            base_url=config.base_url or os.environ.get("TINKER_BASE_URL"),
             extra_metadata={
                 "model_name": config.model_name,
                 "tokenizer_path": config.tokenizer_path,

@@ -9,6 +9,7 @@ refer to `tinker_cookbook/recipes/sl_loop.py`.
 
 import asyncio
 import logging
+import os
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -320,6 +321,7 @@ async def main(config: Config):
     if config.save_run_fingerprint:
         write_run_fingerprint(
             config.log_path,
+            base_url=config.base_url or os.environ.get("TINKER_BASE_URL"),
             extra_metadata={
                 "model_name": config.model_name,
                 "renderer_name": config.renderer_name,

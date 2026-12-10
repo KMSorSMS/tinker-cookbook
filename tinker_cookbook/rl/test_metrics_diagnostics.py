@@ -839,6 +839,64 @@ class TestReproBatchPerfAndVerifiersTags:
         assert "git" in data
         assert "cuda" in data
         assert "timestamp_utc" in data
+        assert "server" not in data
+
+    def test_write_run_fingerprint_fetches_server_config_and_handles_404(self, tmp_path: Path) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        server_payload = {
+            "schema_version": 1,
+            "tinker": {"training_mode": "full_ft", "tinker_deterministic": True},
+            "topology": {"dp_size": 2, "tp_size": 2, "num_gpus_per_node": 8},
+            "hardware": {"device_count": 8, "device_name": "NVIDIA H20"},
+            "versions": {"miles": "0.2.0", "sglang": "1.0.1"},
+        }
+        mode = {"ok": True}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/server_config" and mode["ok"]:
+                    body = json.dumps(server_payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            fp_ok = write_run_fingerprint(
+                tmp_path / "run_with_server",
+                base_url=f"http://127.0.0.1:{port}",
+                extra_metadata={"seed": 42},
+            )
+            data_ok = json.loads(fp_ok.read_text(encoding="utf-8"))
+            assert data_ok["server"]["tinker"]["training_mode"] == "full_ft"
+            assert data_ok["server"]["topology"]["tp_size"] == 2
+            assert data_ok["server"]["hardware"]["device_name"] == "NVIDIA H20"
+
+            mode["ok"] = False
+            fp_404 = write_run_fingerprint(
+                tmp_path / "run_old_server",
+                base_url=f"http://127.0.0.1:{port}",
+                extra_metadata={"seed": 42},
+            )
+            data_404 = json.loads(fp_404.read_text(encoding="utf-8"))
+            assert data_404["server"]["available"] is False
+            assert "404" in data_404["server"]["error"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestAdversarialEdgeCasesAndWireIntegration:
