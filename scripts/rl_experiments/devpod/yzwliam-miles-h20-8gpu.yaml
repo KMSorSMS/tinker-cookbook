@@ -134,7 +134,7 @@ spec:
         - name: TRANSFORMERS_OFFLINE
           value: "1"
         image: ${IMAGE:-registry-local.approaching-ai.com:31024/docker.io/radixark/miles:latest}
-        imagePullPolicy: IfNotPresent
+        imagePullPolicy: Always
         name: miles
         resources:
           limits:
