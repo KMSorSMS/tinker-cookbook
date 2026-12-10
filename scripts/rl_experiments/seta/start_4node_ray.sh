@@ -28,6 +28,9 @@ NET_IF="${NET_IF:-eth0}"
 export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${NET_IF}}"
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${NET_IF}}"
 export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${NET_IF}}"
+# Alibaba Cloud eRDMA (erdma_0/1) fails standard libibverbs ibv_create_qp (EINVAL) without liberdma;
+# use high-speed eth0 TCP sockets for inter-node NCCL while keeping full NVLink intra-node.
+export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 # Multi-node Miles assigns MASTER_ADDR per distributed group; clear any single-node 127.0.0.1 default.
 unset MASTER_ADDR
 
