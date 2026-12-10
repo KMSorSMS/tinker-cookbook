@@ -20,6 +20,8 @@ RAY_PORT="${RAY_PORT:-6379}"
 NUM_GPUS="${NUM_GPUS:-8}"
 
 export PATH="/opt/sglang/bin:${PATH}"
+RL_ROOT="${RL_ROOT:-/mnt/devpod-home/yzwliam/rl-prj}"
+export PYTHONPATH="${RL_ROOT}/miles:${RL_ROOT}/sglang/python:/root/Megatron-LM:${PYTHONPATH:-}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 NET_IF="${NET_IF:-$(ip -o -4 addr show | awk '$2 != "lo" && $4 !~ /^127\./ {print $2; exit}')}"
 NET_IF="${NET_IF:-eth0}"

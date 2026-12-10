@@ -113,6 +113,8 @@ spec:
         env:
         - name: PATH
           value: /opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        - name: PYTHONPATH
+          value: /root/Megatron-LM
         - name: DEVPOD_OWNER
           value: ${OWNER}
         - name: RL_ROOT_CFG
