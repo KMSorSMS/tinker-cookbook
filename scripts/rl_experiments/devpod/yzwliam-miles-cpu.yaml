@@ -1,13 +1,14 @@
 # ==============================================================================
-# 0-GPU 多环境 CPU 工作台通用解耦模板（Tinker 客户端 + 隔离 Dashboard + 开发）
+# 0-GPU 多环境 CPU 工作台通用解耦模板（Tinker 客户端 + 隔离 Dashboard + 评测）
 # ==============================================================================
-# 设计原则：
-#   1. 容器内路径标准化（/models、/opt/venvs/{dashboard,tinker}、$RL_ROOT、$RUNS_DIR），
-#      宿主机挂载路径与集群目录全部参数化（alidev1 默认开箱即用，换集群只需改变量）。
-#   2. 双 Python 虚拟环境全部建在容器本地 /opt/venvs/，彻底解耦机器与 NFS：
-#      - /opt/venvs/tinker    : --system-site-packages 复用镜像 torch/transformers + 独立装 tinker/chz 等
-#      - /opt/venvs/dashboard : 纯净独立 venv（env -u PYTHONPATH，绝不与实验依赖冲突）
-#      支持标准 `source /opt/venvs/{tinker,dashboard}/bin/activate` 或快捷命令 `py-tinker` / `rl-dashboard`。
+# 设计原则（零 .pth 套娃、零 --no-deps、100% 标准独立 venv）：
+#   1. 容器本地自建 2 个完全独立的标准 Python venv（绝不耦合 /opt/sglang 或外部 NFS venv）：
+#      - /opt/venvs/dashboard : 纯 Web 看板环境（无 torch，env -u PYTHONPATH 彻底隔离）
+#      - /opt/venvs/tinker    : 纯独立客户端/评测环境（CPU 版 torch + tinker-cookbook /
+#                               verifiers / eval_math 完整依赖，版本完全自主可控）
+#   2. 路径自然级联：宿主机 SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR；
+#      宿主机 MODELS_HOST_PATH -> 容器 /models（只读，供本地读取 tokenizer）。
+#   3. 与同节点 GPU Pod（yzwliam-miles-h20-8gpu）共享 hostNetwork，127.0.0.1 直连服务。
 #
 # CLI 启动示例：
 #   dp config launch yzwliam-miles-cpu --cluster alidev1 --node node171 --set NAME=rl-cpu
@@ -29,7 +30,6 @@ spec:
         - |
           set -e
           # 自然级联解析路径：SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR
-          # 1) RL_ROOT：auto 自动探测 /mnt 下目录；相对路径自然拼在 /mnt/ 下；绝对路径原样使用
           RL_ROOT="$RL_ROOT_CFG"
           if [ -z "$RL_ROOT" ] || [ "$RL_ROOT" = "auto" ]; then
             if [ -d "/mnt/devpod-home" ]; then
@@ -45,7 +45,7 @@ spec:
               *) RL_ROOT="/mnt/$RL_ROOT" ;;
             esac
           fi
-          # 2) RUNS_DIR：auto 自动取 $RL_ROOT/runs；相对路径自然拼在 $RL_ROOT/ 下；绝对路径原样使用
+
           RUNS_DIR="$RUNS_DIR_CFG"
           if [ -z "$RUNS_DIR" ] || [ "$RUNS_DIR" = "auto" ]; then
             RUNS_DIR="$RL_ROOT/runs"
@@ -55,15 +55,15 @@ spec:
               *) RUNS_DIR="$RL_ROOT/$RUNS_DIR" ;;
             esac
           fi
-          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:/root/Megatron-LM"
+
+          TINKER_PP="$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv"
 
           cat > /etc/profile.d/99-miles-cpu.sh <<PROF
-          export PATH=/opt/venvs/tinker/bin:/opt/sglang/bin:\$PATH
+          export PATH=/opt/venvs/tinker/bin:/usr/local/bin:\$PATH
           export RL_ROOT="$RL_ROOT"
           export RUNS_DIR="$RUNS_DIR"
           export MODELS_DIR="/models"
           export PYTHONPATH="$TINKER_PP"
-          export LD_LIBRARY_PATH=/usr/local/cuda-13.0/compat:\$LD_LIBRARY_PATH
           export HF_HUB_OFFLINE=1
           export TRANSFORMERS_OFFLINE=1
           PROF
@@ -76,7 +76,7 @@ spec:
           [ -z "$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
 
           if [ ! -f /opt/venvs/.dashboard.ready ]; then
-            echo "[bootstrap] creating isolated /opt/venvs/dashboard ..."
+            echo "[bootstrap] creating standalone /opt/venvs/dashboard ..."
             /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/dashboard
             /usr/local/bin/uv pip install --python /opt/venvs/dashboard/bin/python --index-url "$IDX" \
               fastapi uvicorn orjson numpy pyzstd setproctitle psutil rich tokenizers tomli-w
@@ -85,13 +85,24 @@ spec:
           fi
 
           if [ ! -f /opt/venvs/.tinker.ready ]; then
-            echo "[bootstrap] creating /opt/venvs/tinker (inheriting /opt/sglang with zero shadowing) ..."
+            echo "[bootstrap] creating standalone /opt/venvs/tinker (CPU torch + full client deps) ..."
             /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/tinker
-            SGL_SITE=$(/opt/sglang/bin/python -c "import site; print(site.getsitepackages()[0])")
-            TINKER_SITE=$(/opt/venvs/tinker/bin/python -c "import site; print(site.getsitepackages()[0])")
-            echo "import site; site.addsitedir(\"$SGL_SITE\")" > "$TINKER_SITE/zz_sglang_base.pth"
-            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" --no-deps \
-              tinker==0.36.0 tml-renderers==0.5.0 chz==0.4.0 blobfile==3.3.0 lxml pycryptodomex pyqwest==0.15.0 pyzstd setproctitle termcolor tiktoken backports.zstd
+            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python \
+              --index-url https://mirrors.aliyun.com/pytorch-wheels/cpu/ \
+              --extra-index-url "$IDX" \
+              --index-strategy unsafe-best-match \
+              "torch>=2.10" \
+            || /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python \
+              --index-url https://download.pytorch.org/whl/cpu \
+              --extra-index-url "$IDX" \
+              --index-strategy unsafe-best-match \
+              "torch>=2.10"
+            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" \
+              "tinker==0.36.0" "tml-renderers==0.5.0" "chz>=0.4.0" \
+              "transformers>=4.57.6,<=5.5.4" "datasets>=2.14.0" "aiohttp>=3.9.0" \
+              "blobfile>=3.0.0" "cloudpickle>=3.0.0" "pillow>=10.0.0" "pydantic>=2.0.0" \
+              "rich>=13.0.0" "safetensors>=0.4.0" "termcolor>=2.0.0" "tiktoken>=0.12.0" \
+              "tqdm>=4.60.0" sympy pyarrow pytest pytest-asyncio
             touch /opt/venvs/.tinker.ready
             echo "[bootstrap] /opt/venvs/tinker READY"
           fi
@@ -101,7 +112,7 @@ spec:
           #!/usr/bin/env bash
           if [ ! -f /opt/venvs/.tinker.ready ]; then
             echo "[py-tinker] waiting for /opt/venvs/tinker bootstrap (/opt/venvs/.bootstrap.log)..." >&2
-            for _ in \$(seq 1 180); do
+            for _ in \$(seq 1 300); do
               [ -f /opt/venvs/.tinker.ready ] && break
               sleep 1
             done
@@ -140,7 +151,7 @@ spec:
           exec sleep infinity
         env:
         - name: PATH
-          value: /opt/venvs/tinker/bin:/opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          value: /opt/venvs/tinker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         - name: NVIDIA_VISIBLE_DEVICES
           value: void
         - name: DEVPOD_OWNER
@@ -153,8 +164,6 @@ spec:
           value: /models
         - name: PIP_INDEX_URL
           value: "${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
-        - name: LD_LIBRARY_PATH
-          value: /usr/local/cuda-13.0/compat
         - name: HF_HUB_OFFLINE
           value: "1"
         - name: TRANSFORMERS_OFFLINE

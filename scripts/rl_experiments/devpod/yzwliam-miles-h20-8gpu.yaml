@@ -1,13 +1,14 @@
 # ==============================================================================
-# 8×H20 Miles + SGLang + Megatron RL/SFT 通用解耦模板
+# 8×H20 Miles + SGLang + Megatron RL/SFT 通用纯净模板（GPU 服务端专用）
 # ==============================================================================
-# 设计原则：
-#   1. 容器内路径标准化（/models、/opt/venvs/{dashboard,tinker}、$RL_ROOT、$RUNS_DIR），
-#      宿主机挂载路径与集群目录全部参数化（alidev1 默认开箱即用，换集群只需改变量）。
-#   2. 双 Python 虚拟环境全部建在容器本地 /opt/venvs/，不依赖任何外部 NFS venv：
-#      - /opt/venvs/tinker    : --system-site-packages 复用镜像 torch/sglang + 独立装 tinker/chz 等
-#      - /opt/venvs/dashboard : 纯净独立 venv（env -u PYTHONPATH，绝不与实验依赖冲突）
-#      若后续「保存为镜像」，检测到 .ready 后自动跳过安装，实现 0 秒离线启动。
+# 设计原则（零 .pth 套娃、零 --no-deps、100% 标准环境）：
+#   1. GPU Pod 专心跑 Miles + SGLang 8 卡训练/推理服务端，直接使用镜像原装
+#      /opt/sglang/bin/python，开机仅标准补装 tinker==0.36.0（供 Miles Tinker API
+#      服务端协议层使用，约 1 秒只装 2 个包，零覆盖 torch/sglang/transformers）。
+#   2. 路径自然级联：宿主机 SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR；
+#      宿主机 MODELS_HOST_PATH -> 容器 /models（本机 5T NVMe 放权重与 Checkpoint）。
+#   3. 客户端与 Dashboard 请放在同节点的 CPU Pod（yzwliam-miles-cpu）里，通过
+#      hostNetwork 127.0.0.1 直连本机服务端，实现算力与客户端彻底解耦。
 #
 # CLI 启动示例：
 #   dp config launch yzwliam-miles-h20-8gpu --cluster alidev1 --node node171 --set NAME=rl-gpu
@@ -30,7 +31,6 @@ spec:
         - |
           set -e
           # 自然级联解析路径：SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR
-          # 1) RL_ROOT：auto 自动探测 /mnt 下目录；相对路径自然拼在 /mnt/ 下；绝对路径原样使用
           RL_ROOT="$RL_ROOT_CFG"
           if [ -z "$RL_ROOT" ] || [ "$RL_ROOT" = "auto" ]; then
             if [ -d "/mnt/devpod-home" ]; then
@@ -46,7 +46,7 @@ spec:
               *) RL_ROOT="/mnt/$RL_ROOT" ;;
             esac
           fi
-          # 2) RUNS_DIR：auto 自动取 $RL_ROOT/runs；相对路径自然拼在 $RL_ROOT/ 下；绝对路径原样使用
+
           RUNS_DIR="$RUNS_DIR_CFG"
           if [ -z "$RUNS_DIR" ] || [ "$RUNS_DIR" = "auto" ]; then
             RUNS_DIR="$RL_ROOT/runs"
@@ -56,14 +56,15 @@ spec:
               *) RUNS_DIR="$RL_ROOT/$RUNS_DIR" ;;
             esac
           fi
-          TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:/root/Megatron-LM"
+
+          SERVER_PP="$RL_ROOT/miles-full-ft:/root/Megatron-LM"
 
           cat > /etc/profile.d/99-miles-rl.sh <<PROF
-          export PATH=/opt/venvs/tinker/bin:/opt/sglang/bin:\$PATH
+          export PATH=/opt/sglang/bin:\$PATH
           export RL_ROOT="$RL_ROOT"
           export RUNS_DIR="$RUNS_DIR"
           export MODELS_DIR="/models"
-          export PYTHONPATH="$TINKER_PP"
+          export PYTHONPATH="$SERVER_PP"
           export MASTER_ADDR=127.0.0.1
           export CUDA_DEVICE_MAX_CONNECTIONS=1
           export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
@@ -71,79 +72,20 @@ spec:
           export TRANSFORMERS_OFFLINE=1
           PROF
 
-          cat > /usr/local/bin/bootstrap-rl-venvs <<'BOOT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          mkdir -p /opt/venvs
-          IDX="$PIP_INDEX_URL"
-          [ -z "$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
-
-          if [ ! -f /opt/venvs/.dashboard.ready ]; then
-            echo "[bootstrap] creating isolated /opt/venvs/dashboard ..."
-            /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/dashboard
-            /usr/local/bin/uv pip install --python /opt/venvs/dashboard/bin/python --index-url "$IDX" \
-              fastapi uvicorn orjson numpy pyzstd setproctitle psutil rich tokenizers tomli-w
-            touch /opt/venvs/.dashboard.ready
-            echo "[bootstrap] /opt/venvs/dashboard READY"
+          # 仅给原装 /opt/sglang 补装 Miles Tinker API 服务端所需的 tinker 协议包（~1 秒，仅 2 包）
+          if [ ! -f /opt/sglang/.tinker_srv.ready ]; then
+            IDX="$PIP_INDEX_URL"
+            [ -z "$IDX" ] && IDX="https://mirrors.aliyun.com/pypi/simple/"
+            (
+              /usr/local/bin/uv pip install --python /opt/sglang/bin/python --index-url "$IDX" tinker==0.36.0 \
+                && touch /opt/sglang/.tinker_srv.ready
+            ) > /tmp/miles_server_bootstrap.log 2>&1 &
           fi
 
-          if [ ! -f /opt/venvs/.tinker.ready ]; then
-            echo "[bootstrap] creating /opt/venvs/tinker (inheriting /opt/sglang with zero shadowing) ..."
-            /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/tinker
-            SGL_SITE=$(/opt/sglang/bin/python -c "import site; print(site.getsitepackages()[0])")
-            TINKER_SITE=$(/opt/venvs/tinker/bin/python -c "import site; print(site.getsitepackages()[0])")
-            echo "import site; site.addsitedir(\"$SGL_SITE\")" > "$TINKER_SITE/zz_sglang_base.pth"
-            /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" --no-deps \
-              tinker==0.36.0 tml-renderers==0.5.0 chz==0.4.0 blobfile==3.3.0 lxml pycryptodomex pyqwest==0.15.0 pyzstd setproctitle termcolor tiktoken backports.zstd
-            touch /opt/venvs/.tinker.ready
-            echo "[bootstrap] /opt/venvs/tinker READY"
-          fi
-          BOOT
-
-          cat > /usr/local/bin/py-tinker <<EOF
-          #!/usr/bin/env bash
-          if [ ! -f /opt/venvs/.tinker.ready ]; then
-            echo "[py-tinker] waiting for /opt/venvs/tinker bootstrap (/opt/venvs/.bootstrap.log)..." >&2
-            for _ in \$(seq 1 180); do
-              [ -f /opt/venvs/.tinker.ready ] && break
-              sleep 1
-            done
-          fi
-          export RL_ROOT="$RL_ROOT"
-          export RUNS_DIR="$RUNS_DIR"
-          export MODELS_DIR="/models"
-          export PYTHONPATH="$TINKER_PP"
-          exec /opt/venvs/tinker/bin/python "\$@"
-          EOF
-
-          cat > /usr/local/bin/py-dashboard <<'EOF'
-          #!/usr/bin/env bash
-          if [ ! -f /opt/venvs/.dashboard.ready ]; then
-            echo "[py-dashboard] waiting for /opt/venvs/dashboard bootstrap (/opt/venvs/.bootstrap.log)..." >&2
-            for _ in $(seq 1 180); do
-              [ -f /opt/venvs/.dashboard.ready ] && break
-              sleep 1
-            done
-          fi
-          exec env -u PYTHONPATH /opt/venvs/dashboard/bin/python "$@"
-          EOF
-
-          cat > /usr/local/bin/rl-dashboard <<EOF
-          #!/usr/bin/env bash
-          PORT="\$1"
-          [ -z "\$PORT" ] && PORT="7788"
-          RUNS="\$2"
-          [ -z "\$RUNS" ] && RUNS="$RUNS_DIR"
-          exec /usr/local/bin/py-dashboard -u "$RL_ROOT/prime-rl/scripts/start_dashboard.py" --runs-dir "\$RUNS" --port "\$PORT"
-          EOF
-
-          chmod +x /usr/local/bin/bootstrap-rl-venvs /usr/local/bin/py-tinker /usr/local/bin/py-dashboard /usr/local/bin/rl-dashboard
-          mkdir -p /opt/venvs
-          /usr/local/bin/bootstrap-rl-venvs > /opt/venvs/.bootstrap.log 2>&1 &
           exec sleep infinity
         env:
         - name: PATH
-          value: /opt/venvs/tinker/bin:/opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          value: /opt/sglang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         - name: DEVPOD_OWNER
           value: ${OWNER}
         - name: RL_ROOT_CFG
