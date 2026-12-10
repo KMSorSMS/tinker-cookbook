@@ -99,7 +99,7 @@ exec /usr/local/bin/py-tinker -u -m tinker_cookbook.recipes.verifiers_rl.train \
   temperature=1.0 \
   max_tokens="${MAX_TOKENS}" \
   vf_env_id=verifiers-agentenv \
-  vf_env_args="$(cat "${VF_CONFIG}")" \
+  vf_env_args="@${VF_CONFIG}" \
   dataset_n=-1 \
   dataset_seed="${SEED}" \
   num_epochs="${NUM_EPOCHS}" \

@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import chz
 import verifiers.v1 as vf
@@ -48,7 +48,7 @@ class CLIConfig:
 
     # environment configuration
     vf_env_id: str = "reverse-text"
-    vf_env_args: str | None = None  # JSON vf.EnvConfig data merged over the taskset id
+    vf_env_args: str | None = None  # JSON string or @/path/to/file.json merged over the taskset id
     dataset_n: int = -1
     dataset_seed: int | None = None
     num_epochs: int = 1
@@ -60,7 +60,7 @@ class CLIConfig:
     learning_rate: float = 1e-5
     grad_clip_norm: float = 0.0
     loss_fn: LossFnType = "importance_sampling"
-    loss_fn_config: str | None = None  # optional JSON dict forwarded to train.Config.loss_fn_config
+    loss_fn_config: str | None = None  # optional JSON dict or @/path/to/file.json forwarded to train.Config.loss_fn_config
     remove_constant_reward_groups: bool = False
     compute_post_kl: bool = False
     load_checkpoint_path: str | None = None
@@ -99,6 +99,15 @@ class CLIConfig:
     replay_rescore_fn: str | None = None
 
 
+def _load_json_arg(raw: str | None) -> Any:
+    """Parse an inline JSON string or load JSON from an `@path` file."""
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        return json.loads(Path(raw[1:]).expanduser().read_text(encoding="utf-8"))
+    return json.loads(raw)
+
+
 async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     if cli_config.deterministic and cli_config.seed is None:
         raise ValueError("deterministic=True requires an explicit seed")
@@ -116,8 +125,8 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     log_path = cli_config.log_path or f"/tmp/tinker-examples/verifiers_rl/{run_name}"
     cli_utils.check_log_dir(log_path, behavior_if_exists=cli_config.behavior_if_log_dir_exists)
 
-    env_args = json.loads(cli_config.vf_env_args) if cli_config.vf_env_args else {}
-    loss_fn_config = json.loads(cli_config.loss_fn_config) if cli_config.loss_fn_config else None
+    env_args = _load_json_arg(cli_config.vf_env_args) or {}
+    loss_fn_config = _load_json_arg(cli_config.loss_fn_config)
     dataset_builder = VerifiersRLDatasetBuilder(
         vf_env_id=cli_config.vf_env_id,
         vf_env_args=env_args,
@@ -172,9 +181,10 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         await train.main(config)
         return
 
+    chat_template_kwargs = _load_json_arg(cli_config.chat_template_kwargs)
     sampling_extra = (
-        {"chat_template_kwargs": json.loads(cli_config.chat_template_kwargs)}
-        if cli_config.chat_template_kwargs
+        {"chat_template_kwargs": chat_template_kwargs}
+        if chat_template_kwargs
         else {}
     )
     vf_env = env or get_vf_env()
