@@ -29,13 +29,32 @@ spec:
         - -c
         - |
           set -e
+          # 自然级联解析路径：SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR
+          # 1) RL_ROOT：auto 自动探测 /mnt 下目录；相对路径自然拼在 /mnt/ 下；绝对路径原样使用
           RL_ROOT="$RL_ROOT_CFG"
           if [ -z "$RL_ROOT" ] || [ "$RL_ROOT" = "auto" ]; then
-            RL_ROOT="/mnt/devpod-home/$DEVPOD_OWNER/rl-prj"
+            if [ -d "/mnt/devpod-home" ]; then
+              RL_ROOT="/mnt/devpod-home/$DEVPOD_OWNER/rl-prj"
+            elif [ -d "/mnt/$DEVPOD_OWNER" ]; then
+              RL_ROOT="/mnt/$DEVPOD_OWNER/rl-prj"
+            else
+              RL_ROOT="/mnt/rl-prj"
+            fi
+          else
+            case "$RL_ROOT" in
+              /*) ;;
+              *) RL_ROOT="/mnt/$RL_ROOT" ;;
+            esac
           fi
+          # 2) RUNS_DIR：auto 自动取 $RL_ROOT/runs；相对路径自然拼在 $RL_ROOT/ 下；绝对路径原样使用
           RUNS_DIR="$RUNS_DIR_CFG"
           if [ -z "$RUNS_DIR" ] || [ "$RUNS_DIR" = "auto" ]; then
             RUNS_DIR="$RL_ROOT/runs"
+          else
+            case "$RUNS_DIR" in
+              /*) ;;
+              *) RUNS_DIR="$RL_ROOT/$RUNS_DIR" ;;
+            esac
           fi
           TINKER_PP="$RL_ROOT/miles-full-ft:$RL_ROOT/tinker-cookbook:$RL_ROOT/verifiers:$RL_ROOT/verifiers-agentenv:/root/Megatron-LM"
 
