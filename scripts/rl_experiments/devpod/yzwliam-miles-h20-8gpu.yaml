@@ -1,12 +1,13 @@
 # ==============================================================================
 # 8×H20 Miles + SGLang + Megatron RL/SFT 通用纯净模板（GPU 服务端专用）
 # ==============================================================================
-# 设计原则（纯 /opt/sglang 服务端环境 + 统一 miles 可编辑指向）：
+# 设计原则（纯 /opt/sglang 服务端环境 + 统一 miles & sglang 可编辑指向）：
 #   1. GPU Pod 专心跑 Miles + SGLang 8 卡训练/推理服务端，直接使用镜像原装
-#      /opt/sglang/bin/python：开机同步将 $RL_ROOT/miles 以 editable 模式绑定
-#      进 /opt/sglang（取代镜像自带的 /root/miles，彻底避免非登录 Shell/Ray
-#      worker 静默回退到旧代码），并标准补装 tinker==0.36.0（约 1 秒，零覆盖
-#      torch/sglang/transformers）。
+#      /opt/sglang/bin/python：开机同步将 $RL_ROOT/miles 和 $RL_ROOT/sglang/python
+#      以 editable 模式绑定进 /opt/sglang（取代镜像自带的 /root/miles 和
+#      /sgl-workspace/sglang，同时同步镜像预编译 Rust .so 扩展，彻底避免非登录
+#      Shell/Ray worker 静默回退到旧代码），并标准补装 tinker==0.36.0（约 1 秒，
+#      零覆盖 torch/sglang/transformers）。
 #   2. 路径自然级联：宿主机 SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR；
 #      宿主机 MODELS_HOST_PATH -> 容器 /models（本机 5T NVMe 放权重与 Checkpoint）。
 #   3. 客户端与 Dashboard 请放在同节点的 CPU Pod（yzwliam-miles-cpu）里，通过
@@ -59,7 +60,7 @@ spec:
             esac
           fi
 
-          SERVER_PP="$RL_ROOT/miles:/root/Megatron-LM"
+          SERVER_PP="$RL_ROOT/miles:$RL_ROOT/sglang/python:/root/Megatron-LM"
 
           cat > /etc/profile.d/99-miles-rl.sh <<PROF
           export PATH=/opt/sglang/bin:\$PATH
@@ -79,6 +80,20 @@ spec:
           if [ -d "$RL_ROOT/miles" ]; then
             /usr/local/bin/uv pip install --python /opt/sglang/bin/python --no-deps --no-build-isolation -e "$RL_ROOT/miles" \
               > /tmp/miles_editable_install.log 2>&1
+          fi
+
+          # 同步将 /opt/sglang 里的 sglang 可编辑指向统一目录 $RL_ROOT/sglang/python，
+          # 并复用镜像预编译的 Rust .so 扩展（纯离线 0.1 秒，无需 cargo）
+          if [ -d "$RL_ROOT/sglang/python/sglang" ]; then
+            if [ -d "/sgl-workspace/sglang/python/sglang" ]; then
+              (cd /sgl-workspace/sglang/python && find sglang -name "*.so" -print0 | while IFS= read -r -d "" rel; do
+                mkdir -p "$RL_ROOT/sglang/python/$(dirname "$rel")"
+                cp -u "/sgl-workspace/sglang/python/$rel" "$RL_ROOT/sglang/python/$rel"
+              done)
+            fi
+            SGL_SITE="/opt/sglang/lib/python3.12/site-packages"
+            rm -f "$SGL_SITE"/__editable__.sglang-*.pth "$SGL_SITE"/__editable___sglang_*_finder.py
+            echo "$RL_ROOT/sglang/python" > "$SGL_SITE/sglang_editable.pth"
           fi
 
           # 仅给原装 /opt/sglang 补装 Miles Tinker API 服务端所需的 tinker 协议包（~1 秒，仅 2 包）
