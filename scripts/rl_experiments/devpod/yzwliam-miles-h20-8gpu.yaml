@@ -92,7 +92,7 @@ spec:
             /usr/local/bin/uv venv --python /opt/sglang/bin/python /opt/venvs/tinker
             SGL_SITE=$(/opt/sglang/bin/python -c "import site; print(site.getsitepackages()[0])")
             TINKER_SITE=$(/opt/venvs/tinker/bin/python -c "import site; print(site.getsitepackages()[0])")
-            echo "$SGL_SITE" > "$TINKER_SITE/zz_sglang_base.pth"
+            echo "import site; site.addsitedir(\"$SGL_SITE\")" > "$TINKER_SITE/zz_sglang_base.pth"
             /usr/local/bin/uv pip install --python /opt/venvs/tinker/bin/python --index-url "$IDX" --no-deps \
               tinker==0.36.0 tml-renderers==0.5.0 chz==0.4.0 blobfile==3.3.0 lxml pycryptodomex pyqwest==0.15.0 pyzstd setproctitle termcolor tiktoken backports.zstd
             touch /opt/venvs/.tinker.ready
