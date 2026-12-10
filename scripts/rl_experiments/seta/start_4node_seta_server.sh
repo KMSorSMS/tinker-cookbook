@@ -40,6 +40,12 @@ export PYTHONPATH="${RL_ROOT}/miles:${RL_ROOT}/sglang/python:/root/Megatron-LM:$
 export RAY_ADDRESS="${RAY_ADDRESS:-auto}"
 export MILES_RAY_GPU_ROLE_LABEL="${MILES_RAY_GPU_ROLE_LABEL:-miles_role}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+NET_IF="${NET_IF:-$(ip -o -4 addr show | awk '$2 != "lo" && $4 !~ /^127\./ {print $2; exit}')}"
+NET_IF="${NET_IF:-eth0}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${NET_IF}}"
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${NET_IF}}"
+export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${NET_IF}}"
+unset MASTER_ADDR
 export CUDA_DEVICE_MAX_CONNECTIONS=1
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export HF_HOME=/models/.hf-cache

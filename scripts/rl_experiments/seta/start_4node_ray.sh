@@ -21,6 +21,13 @@ NUM_GPUS="${NUM_GPUS:-8}"
 
 export PATH="/opt/sglang/bin:${PATH}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+NET_IF="${NET_IF:-$(ip -o -4 addr show | awk '$2 != "lo" && $4 !~ /^127\./ {print $2; exit}')}"
+NET_IF="${NET_IF:-eth0}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${NET_IF}}"
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${NET_IF}}"
+export TP_SOCKET_IFNAME="${TP_SOCKET_IFNAME:-${NET_IF}}"
+# Multi-node Miles assigns MASTER_ADDR per distributed group; clear any single-node 127.0.0.1 default.
+unset MASTER_ADDR
 
 case "${MODE}" in
   head)
