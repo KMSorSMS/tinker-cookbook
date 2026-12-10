@@ -1,10 +1,12 @@
 # ==============================================================================
 # 8×H20 Miles + SGLang + Megatron RL/SFT 通用纯净模板（GPU 服务端专用）
 # ==============================================================================
-# 设计原则（零 .pth 套娃、零 --no-deps、100% 标准环境）：
+# 设计原则（纯 /opt/sglang 服务端环境 + 统一 miles 可编辑指向）：
 #   1. GPU Pod 专心跑 Miles + SGLang 8 卡训练/推理服务端，直接使用镜像原装
-#      /opt/sglang/bin/python，开机仅标准补装 tinker==0.36.0（供 Miles Tinker API
-#      服务端协议层使用，约 1 秒只装 2 个包，零覆盖 torch/sglang/transformers）。
+#      /opt/sglang/bin/python：开机同步将 $RL_ROOT/miles 以 editable 模式绑定
+#      进 /opt/sglang（取代镜像自带的 /root/miles，彻底避免非登录 Shell/Ray
+#      worker 静默回退到旧代码），并标准补装 tinker==0.36.0（约 1 秒，零覆盖
+#      torch/sglang/transformers）。
 #   2. 路径自然级联：宿主机 SHARED_HOST_PATH -> 容器 /mnt -> RL_ROOT -> RUNS_DIR；
 #      宿主机 MODELS_HOST_PATH -> 容器 /models（本机 5T NVMe 放权重与 Checkpoint）。
 #   3. 客户端与 Dashboard 请放在同节点的 CPU Pod（yzwliam-miles-cpu）里，通过
@@ -71,6 +73,13 @@ spec:
           export HF_HUB_OFFLINE=1
           export TRANSFORMERS_OFFLINE=1
           PROF
+
+          # 同步将 /opt/sglang 里的 miles/miles_plugins 可编辑指向统一目录 $RL_ROOT/miles
+          # （~1 秒离线完成，确保登录 Shell、非登录 SSH 和 Ray worker 均唯一加载 $RL_ROOT/miles）
+          if [ -d "$RL_ROOT/miles" ]; then
+            /usr/local/bin/uv pip install --python /opt/sglang/bin/python --no-deps --no-build-isolation -e "$RL_ROOT/miles" \
+              > /tmp/miles_editable_install.log 2>&1
+          fi
 
           # 仅给原装 /opt/sglang 补装 Miles Tinker API 服务端所需的 tinker 协议包（~1 秒，仅 2 包）
           if [ ! -f /opt/sglang/.tinker_srv.ready ]; then
