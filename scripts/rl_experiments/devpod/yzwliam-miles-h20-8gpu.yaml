@@ -57,7 +57,7 @@ spec:
             esac
           fi
 
-          SERVER_PP="$RL_ROOT/miles-full-ft:/root/Megatron-LM"
+          SERVER_PP="$RL_ROOT/miles:/root/Megatron-LM"
 
           cat > /etc/profile.d/99-miles-rl.sh <<PROF
           export PATH=/opt/sglang/bin:\$PATH
