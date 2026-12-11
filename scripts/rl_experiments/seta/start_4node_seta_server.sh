@@ -5,7 +5,8 @@ set -euo pipefail
 #
 # Topology (aligned with camel-ai/seta qwen3_8_27b_grpo):
 #   - 2 trainer nodes (16xH20): TP=4 x PP=1 x CP=4 = DP=1, max_tokens_per_gpu=32768 -> 131072 seq len
-#   - 2 rollout nodes (16xH20): 8 x TP2 SGLang engines (192GB/engine for 131k KV cache on 96GB H20)
+#   - 2 rollout nodes (16xH20): 16 x TP1 SGLang engines (51GB weights + 16GB 262k KV + 4.7GB Mamba on 96GB H20)
+#     TP=1 eliminates 128 cross-GPU allreduce:tree ops/token under --tinker-deterministic and doubles engine count.
 #   - Uses MILES_RAY_GPU_ROLE_LABEL=miles_role to bind trainer/sampler nodes deterministically.
 #
 # Prerequisites:
@@ -117,7 +118,7 @@ echo "=== Starting 4-Node (32xH20) Qwen3.8-27B Full-FT Tinker Server (131k ctx) 
 echo "  EXP_NAME  : ${EXP_NAME}"
 echo "  MODEL     : ${MODEL_PATH} (${BASE_MODEL}, type=${MODEL_TYPE})"
 echo "  TOPOLOGY  : Actor=2x8 H20 (TP4 x PP1 x CP4, max_tokens_per_gpu=${MAX_TOKENS_PER_GPU} -> 131072)"
-echo "              Rollout=2x8 H20 (8 x TP2 SGLang engines, ctx=${SGLANG_CTX_LEN})"
+echo "              Rollout=2x8 H20 (16 x TP1 SGLang engines, ctx=${SGLANG_CTX_LEN}, balanced router)"
 echo "  LR        : ${LR}, PORT=${PORT}"
 echo "  CKPT_ROOT : ${CKPT_ROOT}"
 echo "  LOG_FILE  : ${LOG_FILE}"
@@ -140,7 +141,7 @@ nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   --actor-num-nodes 2 \
   --actor-num-gpus-per-node 8 \
   --rollout-num-gpus 16 \
-  --rollout-num-gpus-per-engine 2 \
+  --rollout-num-gpus-per-engine 1 \
   --tensor-model-parallel-size 4 \
   --sequence-parallel \
   --pipeline-model-parallel-size 1 \
@@ -170,9 +171,11 @@ nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   --sglang-tokenizer-path "${MODEL_PATH}" \
   --sglang-context-length "${SGLANG_CTX_LEN}" \
   --sglang-max-total-tokens "${SGLANG_MAX_TOTAL_TOKENS}" \
-  --sglang-mem-fraction-static 0.78 \
-  --sglang-max-running-requests 64 \
+  --sglang-mem-fraction-static 0.82 \
+  --sglang-max-running-requests 32 \
   --sglang-cuda-graph-backend-prefill disabled \
+  --router-balance-abs-threshold 4 \
+  --router-balance-rel-threshold 1.2 \
   --deploy-component all > "${LOG_FILE}" 2>&1 &
 
 SRV_PID=$!
