@@ -5,8 +5,8 @@ set -euo pipefail
 #
 # Topology (aligned with camel-ai/seta qwen3_8_27b_grpo):
 #   - 2 trainer nodes (16xH20): TP=4 x PP=1 x CP=4 = DP=1, max_tokens_per_gpu=32768 -> 131072 seq len
-#   - 2 rollout nodes (16xH20): 16 x TP1 SGLang engines (51GB weights + 16GB 262k KV + 4.7GB Mamba on 96GB H20)
-#     TP=1 eliminates 128 cross-GPU allreduce:tree ops/token under --tinker-deterministic and doubles engine count.
+#   - 2 rollout nodes (16xH20): 4 x TP4 SGLang engines (12.8 GB weights/GPU, Radix Cache + Overlap Schedule +
+#     Custom NVLink AllReduce ON -> ~70-90 tok/s/req on H20, matching empirical seta128-lora-01 speed).
 #   - Uses MILES_RAY_GPU_ROLE_LABEL=miles_role to bind trainer/sampler nodes deterministically.
 #
 # Prerequisites:
@@ -29,6 +29,7 @@ MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-32768}"
 SGLANG_CTX_LEN="${SGLANG_CTX_LEN:-163840}"
 SGLANG_MAX_TOTAL_TOKENS="${SGLANG_MAX_TOTAL_TOKENS:-262144}"
 EXPECTED_GPUS="${EXPECTED_GPUS:-32}"
+TINKER_DETERMINISTIC="${TINKER_DETERMINISTIC:-0}"
 
 RUN_DIR="${RUNS_DIR}/${EXP_NAME}"
 CKPT_ROOT="${CKPT_ROOT:-/models/.ckpts-${EXP_NAME}}"
@@ -118,13 +119,18 @@ echo "=== Starting 4-Node (32xH20) Qwen3.8-27B Full-FT Tinker Server (131k ctx) 
 echo "  EXP_NAME  : ${EXP_NAME}"
 echo "  MODEL     : ${MODEL_PATH} (${BASE_MODEL}, type=${MODEL_TYPE})"
 echo "  TOPOLOGY  : Actor=2x8 H20 (TP4 x PP1 x CP4, max_tokens_per_gpu=${MAX_TOKENS_PER_GPU} -> 131072)"
-echo "              Rollout=2x8 H20 (16 x TP1 SGLang engines, ctx=${SGLANG_CTX_LEN}, balanced router)"
+echo "              Rollout=2x8 H20 (4 x TP4 SGLang engines, ctx=${SGLANG_CTX_LEN}, deterministic=${TINKER_DETERMINISTIC}, balanced router)"
 echo "  LR        : ${LR}, PORT=${PORT}"
 echo "  CKPT_ROOT : ${CKPT_ROOT}"
 echo "  LOG_FILE  : ${LOG_FILE}"
 
 model_args_text=$(python "${RL_ROOT}/miles/miles/utils/external_utils/model_args_utils.py" "${MODEL_TYPE}")
 read -r -a model_args <<< "${model_args_text}"
+
+det_args=()
+if [ "${TINKER_DETERMINISTIC}" = "1" ]; then
+  det_args=(--tinker-deterministic)
+fi
 
 nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   "${model_args[@]}" \
@@ -133,7 +139,7 @@ nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   --tinker-server-host 127.0.0.1 \
   --tinker-server-port "${PORT}" \
   --tinker-checkpoint-root "${CKPT_ROOT}" \
-  --tinker-deterministic \
+  "${det_args[@]}" \
   --multi-lora-n-adapters 0 \
   --hf-checkpoint "${MODEL_PATH}" \
   --megatron-to-hf-mode raw \
@@ -141,7 +147,7 @@ nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   --actor-num-nodes 2 \
   --actor-num-gpus-per-node 8 \
   --rollout-num-gpus 16 \
-  --rollout-num-gpus-per-engine 1 \
+  --rollout-num-gpus-per-engine 4 \
   --tensor-model-parallel-size 4 \
   --sequence-parallel \
   --pipeline-model-parallel-size 1 \
@@ -171,8 +177,8 @@ nohup python -u "${RL_ROOT}/miles/serve_tinker.py" \
   --sglang-tokenizer-path "${MODEL_PATH}" \
   --sglang-context-length "${SGLANG_CTX_LEN}" \
   --sglang-max-total-tokens "${SGLANG_MAX_TOTAL_TOKENS}" \
-  --sglang-mem-fraction-static 0.82 \
-  --sglang-max-running-requests 32 \
+  --sglang-mem-fraction-static 0.78 \
+  --sglang-max-running-requests 64 \
   --sglang-cuda-graph-backend-prefill disabled \
   --router-balance-abs-threshold 4 \
   --router-balance-rel-threshold 1.2 \
