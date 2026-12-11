@@ -55,3 +55,49 @@ bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/start_4node_seta_serv
 ```bash
 bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/start_4node_seta_client.sh" exp-qwen38-27b-fullft-seta-4node-01
 ```
+
+---
+
+## Qwen3-8B Full-FT SETA Paper Reproduction + Terminal-Bench 2.0 Evaluation
+
+Directly reproduces CAMEL-AI SETA (`arXiv:2607.10891`, `camel-ai/Qwen3-8B-SETA-Env-RL`, Terminal-Bench 2.0 `3.1% -> 12.0%`):
+
+### 1. Train Qwen3-8B Full-FT on 4×8 H20 (`save_every=10`)
+```bash
+# GPU head node (node171): Actor DP=4 (TP2xPP1xCP2), Rollout 8xTP2 SGLang (40k ctx)
+bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/start_4node_qwen3_8b_seta_server.sh" exp-qwen3-8b-fullft-seta-4node-01
+
+# CPU pod (yzwliam-rl-cpu):
+bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/start_4node_qwen3_8b_seta_client.sh" exp-qwen3-8b-fullft-seta-4node-01
+```
+
+### 2. Export Full-FT Megatron Checkpoint → HuggingFace Safetensors (100% CPU, zero GPU contention)
+```bash
+# List saved steps on node171 GPU Pod:
+/opt/sglang/bin/python "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/export_fullft_ckpt_to_hf.py" \
+  --run-name exp-qwen3-8b-fullft-seta-4node-01 --list-steps
+
+# Export step 10 (or 20 / 30) to /models/hf-exports/... with built-in key/NaN/L2-delta verification:
+/opt/sglang/bin/python "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/export_fullft_ckpt_to_hf.py" \
+  --run-name exp-qwen3-8b-fullft-seta-4node-01 --step 10
+```
+
+### 3. Evaluate Base Qwen3-8B vs RL Checkpoints on Terminal-Bench 2.0 (89 official tasks)
+```bash
+# Step A (once, on yzwliam-rl-cpu): audit 89 official Terminal-Bench 2.0 tasks & build vf-run TOML
+/usr/local/bin/py-tinker "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/prepare_tb2_eval.py" \
+  --download-if-missing \
+  --output "$RL_ROOT/seta-tasks/alidev1-tb2-qwen3-8b.toml" \
+  --validate-harbor
+
+# Step B (on GPU pod): serve Base /models/Qwen3-8B (or exported /models/hf-exports/...-step000010)
+bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/serve_eval_sglang.sh" /models/Qwen3-8B
+
+# Step C (on yzwliam-rl-cpu): run full 89-task Terminal-Bench 2.0 benchmark (or LIMIT=2 for smoke test)
+BASE_URL=http://127.0.0.1:8000/v1 bash "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/run_tb2_eval.sh" tb2-qwen3-8b-base
+
+# Step D (compare Base vs RL checkpoints & per-task diff):
+/usr/local/bin/py-tinker "$RL_ROOT/tinker-cookbook/scripts/rl_experiments/seta/summarize_tb2_eval.py" \
+  "$RL_ROOT/evals/terminal-bench-2/tb2-qwen3-8b-base" \
+  "$RL_ROOT/evals/terminal-bench-2/tb2-qwen3-8b-step000010"
+```
