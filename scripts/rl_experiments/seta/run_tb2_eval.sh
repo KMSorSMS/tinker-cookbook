@@ -71,7 +71,7 @@ fi
 
 if [ "${DRY_RUN}" = "1" ]; then
   echo "=== Dry-Run Validating Terminal-Bench 2.0 vf-run Config ==="
-  exec "${VF_RUN_BIN}" "@${TB2_CONFIG}" "${EXTRA_ARGS[@]}" --dry-run True
+  exec "${VF_RUN_BIN}" @ "${TB2_CONFIG}" "${EXTRA_ARGS[@]}" --dry-run True
 fi
 
 # 1. Ensure sap3 forward (28300->18300) + reverse (TUNNEL_REMOTE_PORT->TUNNEL_PORT) SSH tunnel is alive
@@ -102,7 +102,7 @@ echo "  ROLLOUTS/CONC  : r=${NUM_ROLLOUTS}, max_concurrent=${MAX_CONCURRENT}, li
 echo "  OUTPUT_DIR     : ${EVAL_OUT_DIR}/${RUN_NAME}"
 
 set +e
-"${VF_RUN_BIN}" "@${TB2_CONFIG}" "${EXTRA_ARGS[@]}"
+"${VF_RUN_BIN}" @ "${TB2_CONFIG}" "${EXTRA_ARGS[@]}"
 RC=$?
 set -e
 

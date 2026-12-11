@@ -44,7 +44,12 @@ def _extract_episode_fields(row: dict[str, Any]) -> tuple[str, float, bool, int]
         or "unknown"
     )
     status = row.get("status")
-    has_error = bool(row.get("error")) or (status is not None and status != "ok")
+    has_error = (
+        row.get("ok") is False
+        or bool(row.get("error"))
+        or bool(row.get("errors"))
+        or (status is not None and status != "ok")
+    )
 
     reward = row.get("reward")
     if reward is None:
@@ -52,19 +57,20 @@ def _extract_episode_fields(row: dict[str, Any]) -> tuple[str, float, bool, int]
         if traces and isinstance(traces, list):
             first = traces[0]
             reward = first.get("reward")
-            if first.get("error") or (first.get("status") not in (None, "ok")):
+            if first.get("ok") is False or first.get("error") or (first.get("status") not in (None, "ok")):
                 has_error = True
     reward_val = float(reward) if reward is not None else 0.0
 
     turns = 0
-    traces = row.get("traces") or []
-    if isinstance(traces, list) and traces:
-        for tr in traces:
-            turns += len(tr.get("turns") or tr.get("messages") or [])
+    if isinstance(row.get("num_turns"), int):
+        turns = row["num_turns"]
     elif isinstance(row.get("turns"), list):
         turns = len(row["turns"])
-    elif isinstance(row.get("num_turns"), int):
-        turns = row["num_turns"]
+    else:
+        traces = row.get("traces") or []
+        if isinstance(traces, list) and traces:
+            for tr in traces:
+                turns += len(tr.get("turns") or tr.get("messages") or [])
 
     return str(task_name), reward_val, has_error, turns
 
