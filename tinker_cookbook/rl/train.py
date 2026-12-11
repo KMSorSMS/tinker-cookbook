@@ -366,6 +366,10 @@ async def train_step(
     loss_fn: LossFnType,
     loss_fn_config: dict[str, Any] | None = None,
     grad_clip_norm: float = 0.0,
+    adam_beta1: float = 0.9,
+    adam_beta2: float = 0.95,
+    adam_eps: float = 1e-8,
+    weight_decay: float = 0.0,
     metrics: dict[str, Any] | None = None,
     *,
     training_entropies_out: list[torch.Tensor] | None = None,
@@ -413,9 +417,10 @@ async def train_step(
 
     adam_params = tinker.AdamParams(
         learning_rate=learning_rate,
-        beta1=0.9,
-        beta2=0.95,
-        eps=1e-8,
+        beta1=adam_beta1,
+        beta2=adam_beta2,
+        eps=adam_eps,
+        weight_decay=weight_decay,
         grad_clip_norm=grad_clip_norm,
     )
     training_logprobs_D: list[torch.Tensor] = []
@@ -608,6 +613,11 @@ class Config:
     num_substeps: int = 1
     # Global L2 gradient clip norm forwarded to AdamParams (0.0 = unclipped).
     grad_clip_norm: float = 0.0
+    # AdamW hyperparameters forwarded to AdamParams on every optim_step.
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    adam_eps: float = 1e-8
+    weight_decay: float = 0.0
     # LoRA rank for the training adapter.
     lora_rank: int = 32
 
@@ -1811,9 +1821,10 @@ async def do_train_step_streaming_and_get_sampling_client(
         # Enqueue optim_step before awaiting results (so they land on same clock cycle)
         adam_params = tinker.AdamParams(
             learning_rate=config.learning_rate,
-            beta1=0.9,
-            beta2=0.95,
-            eps=1e-8,
+            beta1=config.adam_beta1,
+            beta2=config.adam_beta2,
+            eps=config.adam_eps,
+            weight_decay=config.weight_decay,
             grad_clip_norm=config.grad_clip_norm,
         )
         async with trace.scope_span(f"train/optim_substep_{i_substep}_enqueue"):
@@ -1965,6 +1976,10 @@ async def do_train_step_and_get_sampling_client(
         loss_fn=config.loss_fn,
         loss_fn_config=config.effective_loss_fn_config(),
         grad_clip_norm=config.grad_clip_norm,
+        adam_beta1=config.adam_beta1,
+        adam_beta2=config.adam_beta2,
+        adam_eps=config.adam_eps,
+        weight_decay=config.weight_decay,
         metrics=metrics,
         training_entropies_out=training_entropies_D,
     )
@@ -2351,6 +2366,11 @@ async def main(
                 "renderer_name": config.renderer_name,
                 "recipe_name": config.recipe_name,
                 "learning_rate": config.learning_rate,
+                "adam_beta1": config.adam_beta1,
+                "adam_beta2": config.adam_beta2,
+                "adam_eps": config.adam_eps,
+                "weight_decay": config.weight_decay,
+                "grad_clip_norm": config.grad_clip_norm,
                 "loss_fn": config.loss_fn,
                 "loss_fn_config": effective_loss_fn_config,
                 "lora_rank": config.lora_rank,

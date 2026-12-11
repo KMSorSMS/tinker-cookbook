@@ -59,6 +59,10 @@ class CLIConfig:
     num_substeps: int = 1
     learning_rate: float = 1e-5
     grad_clip_norm: float = 0.0
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    adam_eps: float = 1e-8
+    weight_decay: float = 0.0
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: str | None = None  # optional JSON dict or @/path/to/file.json forwarded to train.Config.loss_fn_config
     remove_constant_reward_groups: bool = False
@@ -139,6 +143,10 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     config = train.Config(
         learning_rate=cli_config.learning_rate,
         grad_clip_norm=cli_config.grad_clip_norm,
+        adam_beta1=cli_config.adam_beta1,
+        adam_beta2=cli_config.adam_beta2,
+        adam_eps=cli_config.adam_eps,
+        weight_decay=cli_config.weight_decay,
         dataset_builder=dataset_builder,
         model_name=cli_config.model_name,
         tokenizer_path=cli_config.tokenizer_path,
