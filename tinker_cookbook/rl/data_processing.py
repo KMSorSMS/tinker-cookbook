@@ -147,9 +147,16 @@ def compute_advantages(trajectory_groups_P: list[TrajectoryGroup]) -> list[torch
     advantages_P: list[torch.Tensor] = []
 
     for traj_group in trajectory_groups_P:
-        rewards_G = torch.tensor(traj_group.get_total_rewards(), dtype=torch.float32)
-        advantages_G = rewards_G - rewards_G.mean()
-        advantages_P.append(advantages_G)
+        rewards = traj_group.get_total_rewards()
+        if all_same(rewards):
+            advantages_P.append(torch.zeros(len(rewards), dtype=torch.float32))
+            continue
+        rewards_G = torch.tensor(rewards, dtype=torch.float64)
+        # Center advantages within the group in float64 to avoid float32
+        # cancellation residuals, then zero tiny floating-point noise.
+        adv_64 = rewards_G - rewards_G.mean()
+        adv_64 = torch.where(adv_64.abs() < 1e-12, torch.zeros_like(adv_64), adv_64)
+        advantages_P.append(adv_64.to(torch.float32))
 
     return advantages_P
 

@@ -25,7 +25,7 @@ class TokensWithLogprobs:
 
     tokens: list[int]
     maybe_logprobs: list[float] | None
-    stop_reason: tinker.StopReason = "stop"
+    stop_reason: tinker.StopReason | None = None
 
     @property
     def logprobs(self) -> list[float]:

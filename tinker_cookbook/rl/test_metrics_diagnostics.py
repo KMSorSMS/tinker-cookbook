@@ -18,8 +18,14 @@ from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.recipes.verifiers_rl.test_verifiers_env_epochs import (
     _load_verifiers_env_module,
 )
-from tinker_cookbook.rl.data_processing import remove_constant_reward_groups_with_builders
-from tinker_cookbook.rl.metric_util import compute_trajectory_metrics
+from tinker_cookbook.rl.data_processing import (
+    compute_advantages,
+    remove_constant_reward_groups_with_builders,
+)
+from tinker_cookbook.rl.metric_util import (
+    compute_group_unique_response_frac,
+    compute_trajectory_metrics,
+)
 from tinker_cookbook.rl.metrics import (
     aggregate_fwd_bwd_metrics,
     aggregate_optim_metrics,
@@ -122,6 +128,7 @@ class TestComputeKlSampleTrainDiagnostics:
         assert m["optim/kl_sample_train_v1"] == pytest.approx(0.0, abs=1e-7)
         assert m["optim/kl_sample_train_v2"] == pytest.approx(0.0, abs=1e-7)
         assert m["mismatch_kl/all/mean"] == pytest.approx(0.0, abs=1e-7)
+        assert m["is/kl_k3_over_k2"] == pytest.approx(1.0, abs=1e-7)
         assert m["is/token_mult_prob_error"] == pytest.approx(1.0, abs=1e-7)
         assert m["is/log_ratio_abs_p99"] == pytest.approx(0.0, abs=1e-7)
         assert m["is/log_ratio_abs_max"] == pytest.approx(0.0, abs=1e-7)
@@ -137,7 +144,9 @@ class TestComputeKlSampleTrainDiagnostics:
         assert m["is/chi2_seq"] == pytest.approx(0.0, abs=1e-7)
         assert m["is/ess_ratio"] == pytest.approx(1.0, abs=1e-7)
         assert m["is/veto_seq_frac"] == pytest.approx(0.0, abs=1e-7)
+        assert m["is/pos_extreme_seq_frac"] == pytest.approx(0.0, abs=1e-7)
         assert m["repro/logprob_exact_match_frac"] == pytest.approx(1.0, abs=1e-7)
+        assert m["repro/logprob_zero_ulp_frac"] == pytest.approx(1.0, abs=1e-7)
         assert m["optim/sample_nll"] == pytest.approx(1.5, abs=1e-6)
         assert m["optim/train_nll"] == pytest.approx(1.5, abs=1e-6)
         assert m["optim/entropy"] == pytest.approx(1.5, abs=1e-6)
@@ -152,7 +161,7 @@ class TestComputeKlSampleTrainDiagnostics:
         )
         t1 = torch.tensor([-1.0, -0.8, -1.2], dtype=torch.float32)
 
-        # Seq 2: delta = [10.0, 0.0] -> r = exp(10) > 1e4 -> triggers veto & k3 >> k2
+        # Seq 2: delta = [10.0, 0.0] -> r = exp(10) > 1e4 -> upper tail (pos_extreme), not lower veto
         d2 = _make_datum(
             sampling_logprobs=[-11.0, -1.0],
             mask=[1.0, 1.0],
@@ -162,31 +171,34 @@ class TestComputeKlSampleTrainDiagnostics:
 
         m = compute_kl_sample_train([d1, d2], [t1, t2])
         assert all(math.isfinite(v) for v in m.values())
-        assert m["is/veto_seq_frac"] == pytest.approx(0.5)
+        assert m["is/veto_seq_frac"] == pytest.approx(0.0)
+        assert m["is/pos_extreme_seq_frac"] == pytest.approx(0.5)
         assert m["is/kl_k3_over_k2"] > 2.0
         assert m["is/token_mult_prob_error"] > 1.0
         assert m["is/log_ratio_abs_max"] == pytest.approx(10.0, abs=1e-4)
         # 2 out of 5 tokens have |delta| == 0 < 1e-6
         assert m["repro/logprob_exact_match_frac"] == pytest.approx(0.4)
+        assert m["repro/logprob_zero_ulp_frac"] == pytest.approx(0.4)
         assert 0.0 < m["is/ess_ratio"] < 1.0
         assert m["is/chi2_token"] > 0.0
 
     def test_chi2_is_always_non_negative_when_mean_ratio_below_one(self) -> None:
-        # Regression: mean(r^2) - 1 can go negative on finite batches or geometric
-        # sequence ratios where E[r] < 1; Pearson E[(r - 1)^2] is strictly >= 0.
+        # Regression: mean(r^2) - 1 can go negative on finite batches; Pearson E[(r - 1)^2] >= 0.
+        # chi2_seq uses canonical sequence product exp(sum_t delta_t) (Liu et al. 2025).
         d = _make_datum(
             sampling_logprobs=[-0.5, -0.5, -0.5, -0.5],
             mask=[1.0, 1.0, 1.0, 1.0],
             advantages=[1.0, 1.0, 1.0, 1.0],
         )
-        # training logprobs strictly lower than sampling -> ratios < 1 (exp(-0.2) ~= 0.8187)
+        # training logprobs strictly lower than sampling -> token ratio exp(-0.2), seq ratio exp(-0.8)
         t_lp = torch.tensor([-0.7, -0.7, -0.7, -0.7], dtype=torch.float32)
         m = compute_kl_sample_train([d], [t_lp])
-        expected = (math.exp(-0.2) - 1.0) ** 2
+        expected_tok = (math.exp(-0.2) - 1.0) ** 2
+        expected_seq = (math.exp(-0.8) - 1.0) ** 2
         assert m["is/chi2_token"] >= 0.0
         assert m["is/chi2_seq"] >= 0.0
-        assert m["is/chi2_token"] == pytest.approx(expected, rel=1e-5)
-        assert m["is/chi2_seq"] == pytest.approx(expected, rel=1e-5)
+        assert m["is/chi2_token"] == pytest.approx(expected_tok, rel=1e-5)
+        assert m["is/chi2_seq"] == pytest.approx(expected_seq, rel=1e-5)
 
     def test_extreme_deltas_stay_finite(self) -> None:
         d = _make_datum(
@@ -198,6 +210,7 @@ class TestComputeKlSampleTrainDiagnostics:
         m = compute_kl_sample_train([d], [t_lp])
         assert all(math.isfinite(v) for v in m.values())
         assert m["is/veto_seq_frac"] == 1.0
+        assert m["is/pos_extreme_seq_frac"] == 1.0
 
     def test_empty_action_mask_returns_empty_dict(self) -> None:
         d = _make_datum(sampling_logprobs=[-1.0], mask=[0.0], advantages=[0.0])
@@ -369,7 +382,7 @@ class TestIncorporateKlPenalty:
         assert res["kl_policy_base_k2"] == pytest.approx(expected_k2, rel=1e-5)
         assert res["kl_policy_base_k3"] == pytest.approx(expected_k3, rel=1e-5)
         assert res["kl_policy_base_k3_over_k2"] == pytest.approx(
-            expected_k3 / (expected_k2 + 1e-8), rel=1e-5
+            (expected_k3 + 1e-8) / (expected_k2 + 1e-8), rel=1e-5
         )
 
 
@@ -974,3 +987,658 @@ class TestAdversarialEdgeCasesAndWireIntegration:
         assert torch.equal(d.loss_fn_inputs["advantages"].to_torch(), adv_before)
         assert "kl_policy_base" in res
         assert res["kl_policy_base_k3"] >= 0.0
+
+
+# ---------------------------------------------------------------------------
+# 7. P0 & P1 metric precision, canonical definitions, and wiring regressions
+# ---------------------------------------------------------------------------
+
+
+class TestP0P1MetricRegressions:
+    def test_compute_advantages_float32_uniform_and_centering_precision(self) -> None:
+        # Uniform float32-imprecise rewards [-0.1] * 8 must produce exact zeros
+        # (previously float32 mean subtraction yielded ~-7.45e-9 != 0).
+        tg_uniform = TrajectoryGroup(
+            trajectories_G=[_make_traj([[i]]) for i in range(8)],
+            final_rewards_G=[-0.1] * 8,
+            metrics_G=[{}] * 8,
+        )
+        # Non-uniform rewards where middle element equals exact mean (0.1)
+        tg_centered = TrajectoryGroup(
+            trajectories_G=[_make_traj([[i]]) for i in range(3)],
+            final_rewards_G=[0.0, 0.1, 0.2],
+            metrics_G=[{}, {}, {}],
+        )
+        # Empty group
+        tg_empty = TrajectoryGroup(trajectories_G=[], final_rewards_G=[], metrics_G=[])
+
+        advs = compute_advantages([tg_uniform, tg_centered, tg_empty])
+        assert advs[0].dtype == torch.float32
+        assert torch.equal(advs[0], torch.zeros(8, dtype=torch.float32))
+        assert advs[1].dtype == torch.float32
+        assert advs[1][1].item() == 0.0
+        assert advs[1][0].item() == pytest.approx(-0.1, abs=1e-7)
+        assert advs[1][2].item() == pytest.approx(0.1, abs=1e-7)
+        assert advs[2].numel() == 0 and advs[2].dtype == torch.float32
+
+    def test_chi2_seq_uses_sequence_product_distinct_from_gspo_geo_mean(self) -> None:
+        # 4 tokens each with delta=+0.5:
+        #   sequence product ratio = exp(2.0), chi2_seq = (exp(2.0) - 1)^2
+        #   GSPO geometric-mean ratio = exp(0.5), seq_is_geo_max_dev = exp(0.5) - 1
+        d = _make_datum(
+            sampling_logprobs=[-2.0] * 4,
+            mask=[1.0] * 4,
+            advantages=[1.0] * 4,
+        )
+        t_lp = torch.tensor([-1.5] * 4, dtype=torch.float32)
+        m = compute_kl_sample_train([d], [t_lp])
+        assert m["is/chi2_seq"] == pytest.approx((math.exp(2.0) - 1.0) ** 2, rel=1e-5)
+        assert m["optim/seq_is_geo_max_dev"] == pytest.approx(math.exp(0.5) - 1.0, rel=1e-5)
+
+    def test_kl_k3_precision_tiny_and_large_negative_and_laplace_smoothing(self) -> None:
+        # Tiny float64 delta (1e-9): expm1(d) - d == 0.5e-18 (no cancellation or negative)
+        d_tiny = tinker.Datum(
+            model_input=tinker.ModelInput.from_ints([1, 2]),
+            loss_fn_inputs={
+                "target_tokens": TensorData.from_torch(torch.tensor([10, 11], dtype=torch.long)),
+                "logprobs": TensorData.from_torch(torch.tensor([-1.0, -1.0], dtype=torch.float64)),
+                "mask": TensorData.from_torch(torch.tensor([1.0, 1.0], dtype=torch.float32)),
+                "advantages": TensorData.from_torch(torch.tensor([1.0, -1.0], dtype=torch.float32)),
+            },
+        )
+        t_tiny = torch.tensor([-1.0 + 1e-9, -1.0 - 1e-9], dtype=torch.float64)
+        m_tiny = compute_kl_sample_train([d_tiny], [t_tiny])
+        assert m_tiny["mismatch_kl/all/mean"] >= 0.0
+        assert m_tiny["mismatch_kl/all/mean"] == pytest.approx(0.5e-18, rel=1e-3)
+        assert m_tiny["is/kl_k3_over_k2"] == pytest.approx(1.0, rel=1e-6)
+
+        # Large negative delta (-50): must NOT clamp negative side at -20 (should be ~49.0, not 19.0)
+        d_neg = _make_datum(sampling_logprobs=[-1.0], mask=[1.0], advantages=[1.0])
+        m_neg = compute_kl_sample_train([d_neg], [torch.tensor([-51.0], dtype=torch.float32)])
+        assert m_neg["mismatch_kl/all/mean"] == pytest.approx(49.0, rel=1e-6)
+
+        # incorporate_kl_penalty: exact match -> k3/k2 == 1.0; large d=+50 -> -d=-50 -> k3 == 49.0
+        class _ExactClient:
+            async def compute_logprobs_async(self, seq_input: Any) -> list[float]:
+                return [0.0, -1.0, -2.0]
+
+        d_eq = _make_datum([-1.0, -2.0], [1.0, 1.0], [1.0, -1.0])
+        res_eq = asyncio.run(
+            incorporate_kl_penalty([d_eq], _ExactClient(), kl_penalty_coef=0.0, kl_discount_factor=0.0)
+        )
+        assert res_eq["kl_policy_base_k3"] == pytest.approx(0.0, abs=1e-12)
+        assert res_eq["kl_policy_base_k3_over_k2"] == pytest.approx(1.0, abs=1e-7)
+
+        class _FarBaseClient:
+            async def compute_logprobs_async(self, seq_input: Any) -> list[float]:
+                return [0.0, -51.0]
+
+        d_far = _make_datum([-1.0], [1.0], [1.0])
+        res_far = asyncio.run(
+            incorporate_kl_penalty([d_far], _FarBaseClient(), kl_penalty_coef=0.0, kl_discount_factor=0.0)
+        )
+        assert res_far["kl_policy_base_k3"] == pytest.approx(49.0, rel=1e-6)
+
+        # Streaming KL base aggregation at exact match -> Laplace limit 1.0
+        agg_zero = _aggregate_streaming_kl_base_metrics(
+            [({"kl_policy_base": 0.0, "kl_policy_base_k2": 0.0, "kl_policy_base_k3": 0.0}, 10)]
+        )
+        assert agg_zero["kl_policy_base_k3_over_k2"] == pytest.approx(1.0, abs=1e-7)
+
+    def test_veto_one_sided_lower_vs_pos_extreme_upper_and_zero_ulp_frac(self) -> None:
+        # Seq 0: mild (1 bitwise exact, 1 within 1e-7 < 1e-6 but != 0)
+        d0 = _make_datum([-1.0, -1.0], [1.0, 1.0], [1.0, 1.0])
+        t0 = torch.tensor([-1.0, -1.0 + 1e-7], dtype=torch.float32)
+        # Seq 1: lower tail veto (delta = -10 < -log(1e4))
+        d1 = _make_datum([-1.0, -1.0], [1.0, 1.0], [-1.0, -1.0])
+        t1 = torch.tensor([-11.0, -1.0], dtype=torch.float32)
+        # Seq 2: upper tail extreme (delta = +10 > +log(1e4))
+        d2 = _make_datum([-11.0, -1.0], [1.0, 1.0], [1.0, 1.0])
+        t2 = torch.tensor([-1.0, -1.0], dtype=torch.float32)
+
+        m = compute_kl_sample_train([d0, d1, d2], [t0, t1, t2])
+        assert m["is/veto_seq_frac"] == pytest.approx(1.0 / 3.0)
+        assert m["is/pos_extreme_seq_frac"] == pytest.approx(1.0 / 3.0)
+        # Out of 6 tokens: 3 bitwise identical (d0[0], d1[1], d2[1]), 1 within 1e-7 (d0[1])
+        assert m["repro/logprob_zero_ulp_frac"] == pytest.approx(3.0 / 6.0)
+        assert m["repro/logprob_exact_match_frac"] == pytest.approx(4.0 / 6.0)
+
+    def test_entropy_cov_excludes_zero_adv_and_ppo_clipped_tokens(self) -> None:
+        # Active unclipped tokens: idx 0 (lp=-0.1, A=+2), idx 1 (lp=-3.0, A=-2)
+        # Inactive A=0 token: idx 2 (extreme lp=-50.0, must be excluded!)
+        # PPO-clipped high token: idx 3 (r=2.0 > 1.2, A=+5.0, lp=-20.0, excluded only for PPO!)
+        s_lp = [-0.1, -3.0, -50.0, -20.0 - math.log(2.0)]
+        t_lp = [-0.1, -3.0, -50.0, -20.0]
+        adv = [2.0, -2.0, 0.0, 5.0]
+        d = _make_datum(s_lp, [1.0] * 4, adv)
+
+        # Reference on active unclipped tokens [0, 1]
+        lp_01 = torch.tensor([-0.1, -3.0], dtype=torch.float64)
+        a_01 = torch.tensor([2.0, -2.0], dtype=torch.float64)
+        expected_ppo_cov = ((lp_01 - lp_01.mean()) * (a_01 - a_01.mean())).mean().item()
+
+        # Reference on all active tokens [0, 1, 3] (importance_sampling / cispo)
+        lp_013 = torch.tensor([-0.1, -3.0, -20.0], dtype=torch.float64)
+        a_013 = torch.tensor([2.0, -2.0, 5.0], dtype=torch.float64)
+        expected_is_cov = ((lp_013 - lp_013.mean()) * (a_013 - a_013.mean())).mean().item()
+
+        # Also test loss_fn_config with explicit None values (must fall back to defaults safely)
+        m_ppo = compute_kl_sample_train(
+            [d],
+            [torch.tensor(t_lp, dtype=torch.float32)],
+            loss_fn="ppo",
+            loss_fn_config={"clip_low_threshold": None, "clip_high_threshold": None},
+        )
+        assert m_ppo["optim/entropy_cov"] == pytest.approx(expected_ppo_cov, rel=1e-5)
+
+        m_is = compute_kl_sample_train(
+            [d], [torch.tensor(t_lp, dtype=torch.float32)], loss_fn="importance_sampling"
+        )
+        assert m_is["optim/entropy_cov"] == pytest.approx(expected_is_cov, rel=1e-5)
+
+        # CISPO keeps gradient on clipped tokens -> matches all-active tokens
+        m_cispo = compute_kl_sample_train(
+            [d],
+            [torch.tensor(t_lp, dtype=torch.float32)],
+            loss_fn="cispo",
+            loss_fn_config={"clip_low_threshold": None, "clip_high_threshold": 1.5},
+        )
+        assert m_cispo["optim/entropy_cov"] == pytest.approx(expected_is_cov, rel=1e-5)
+
+        # All-zero advantages or all-PPO-clipped active tokens -> both emit 0.0
+        d_zero = _make_datum([-1.0, -2.0], [1.0, 1.0], [0.0, 0.0])
+        m_zero = compute_kl_sample_train([d_zero], [torch.tensor([-1.0, -2.0])], loss_fn="ppo")
+        assert m_zero["optim/entropy_cov"] == 0.0
+        assert m_zero["optim/entropy_cov_top002_share"] == 0.0
+
+        d_all_clip = _make_datum([-3.0, -3.0], [1.0, 1.0], [1.0, 1.0])
+        m_all_clip = compute_kl_sample_train(
+            [d_all_clip], [torch.tensor([-1.0, -1.0])], loss_fn="ppo"
+        )
+        assert m_all_clip["optim/entropy_cov"] == 0.0
+        assert m_all_clip["optim/entropy_cov_top002_share"] == 0.0
+
+    def test_canonical_repetition_seq_rep_20_and_repeat_40gram_token_frac(self) -> None:
+        # Ep 0: P40 + P40 (80 tokens):
+        #   40-gram at i=40 repeats i=0 -> covers tokens [40..79] -> 40/80 = 0.5
+        #   20-grams: 61 total, i=40..60 duplicate i=0..20 (21 duplicates) -> 21/61
+        p40 = list(range(100, 140))
+        ep0 = _make_traj([p40 + p40], reward=0.0)
+
+        # Ep 1: two turns, each < 40 tokens, identical 20-token content across turns:
+        #   within-turn has NO repetition (cross-turn must NOT merge), so both == 0.0
+        p20 = list(range(200, 220))
+        ep1 = _make_traj([p20, p20], reward=1.0)
+
+        # Ep 2: constant run [7] * 80:
+        #   20-grams: 61 total, 1 unique -> 60/61
+        #   40-grams: first occurrence at i=0, repeats at i=1..40 covering [1..79] -> 79/80
+        ep2 = _make_traj([[7] * 80], reward=0.0)
+
+        tg = TrajectoryGroup(
+            trajectories_G=[ep0, ep1, ep2],
+            final_rewards_G=[0.0, 0.0, 0.0],
+            metrics_G=[{}, {}, {}],
+        )
+        m = compute_trajectory_metrics([tg], [[]])
+        assert m["env/all/seq_rep_20"] == pytest.approx(((21.0 / 61.0) + 0.0 + (60.0 / 61.0)) / 3.0)
+        assert m["env/all/repeat_40gram_token_frac"] == pytest.approx((0.5 + 0.0 + (79.0 / 80.0)) / 3.0)
+        # Legacy key still emitted
+        assert "env/all/repeat_8gram_frac" in m
+
+    def test_multiturn_loss_mask_ratio_prefix_dedup_and_parse_error_masking(self) -> None:
+        # 3-turn prefix-extending trajectory:
+        #   turn 0: ob=[0..99] (100), ac=[1000..1009] (10)
+        #   turn 1: ob=ob0+ac0+[200..219] (130, delta=20), ac=[2000..2009] (10)
+        #   turn 2: ob=ob1+ac1+[300..319] (160, delta=20), ac=[3000..3009] (10)
+        # Unique ob = 100 + 20 + 20 = 140; total ac = 30; total unique = 170.
+        ob0 = list(range(100))
+        ac0 = list(range(1000, 1010))
+        ob1 = ob0 + ac0 + list(range(200, 220))
+        ac1 = list(range(2000, 2010))
+        ob2 = ob1 + ac1 + list(range(300, 320))
+        ac2 = list(range(3000, 3010))
+
+        def _build_mt(mask_turn1: bool) -> Trajectory:
+            return Trajectory(
+                transitions=[
+                    Transition(
+                        ob=tinker.ModelInput.from_ints(ob0),
+                        ac=TokensWithLogprobs(tokens=ac0, maybe_logprobs=[-0.1] * 10),
+                        reward=0.0,
+                        episode_done=False,
+                    ),
+                    Transition(
+                        ob=tinker.ModelInput.from_ints(ob1),
+                        ac=TokensWithLogprobs(tokens=ac1, maybe_logprobs=[-0.1] * 10),
+                        reward=0.0,
+                        episode_done=False,
+                        metrics={"parse_error_masked": 1.0} if mask_turn1 else {},
+                    ),
+                    Transition(
+                        ob=tinker.ModelInput.from_ints(ob2),
+                        ac=TokensWithLogprobs(tokens=ac2, maybe_logprobs=[-0.1] * 10),
+                        reward=1.0,
+                        episode_done=True,
+                    ),
+                ],
+                final_ob=tinker.ModelInput.empty(),
+            )
+
+        tg_unmasked = TrajectoryGroup(
+            trajectories_G=[_build_mt(False)], final_rewards_G=[0.0], metrics_G=[{}]
+        )
+        m_unmasked = compute_trajectory_metrics([tg_unmasked], [[]])
+        assert m_unmasked["env/all/total_ac_tokens"] == 30
+        assert m_unmasked["env/all/loss_mask_ratio"] == pytest.approx(30.0 / 170.0)
+
+        tg_masked = TrajectoryGroup(
+            trajectories_G=[_build_mt(True)], final_rewards_G=[0.0], metrics_G=[{}]
+        )
+        m_masked = compute_trajectory_metrics([tg_masked], [[]])
+        assert m_masked["env/all/total_ac_tokens"] == 30
+        assert m_masked["env/all/loss_mask_ratio"] == pytest.approx(20.0 / 170.0)
+
+    def test_explicit_correct_metric_and_empty_group_and_context_overflow(self) -> None:
+        # Group 0 (all good via explicit correct=1.0 despite shaped reward 0.3 < 0.5)
+        g0 = TrajectoryGroup(
+            trajectories_G=[
+                _make_traj([[1, 2, 3, 4]], reward=0.3),  # len 4, correct via metrics_G
+                _make_traj([[1, 2, 3, 4, 5, 6]], reward=0.3, turn_metrics=[{"correct": 1.0}]),
+            ],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{"correct": 1.0}, {}],
+        )
+        # Group 1 (all bad via explicit correct=0.0 despite shaped reward 0.8 >= 0.5)
+        g1 = TrajectoryGroup(
+            trajectories_G=[
+                _make_traj(
+                    [[1] * 10],
+                    reward=0.8,
+                    turn_metrics=[{"context_overflow": 1.0, "stop/context_overflow": 1.0}],
+                    stop_reason=StopReason.CONTEXT_OVERFLOW,
+                ),
+                _make_traj([[1] * 20], reward=0.8),
+            ],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{"correct": 0.0}, {"correct": 0.0}],
+        )
+        # Group 2 (empty group — must not count as all_bad or dilute denominator)
+        g_empty = TrajectoryGroup(trajectories_G=[], final_rewards_G=[], metrics_G=[])
+
+        m = compute_trajectory_metrics([g0, g1, g_empty], [[], [], []])
+        assert m["env/all/by_group/frac_all_good"] == pytest.approx(0.5)
+        assert m["env/all/by_group/frac_all_bad"] == pytest.approx(0.5)
+        assert m["env/all/by_group/frac_mixed"] == pytest.approx(0.0)
+        assert m["env/all/ac_tokens_correct_mean"] == pytest.approx(5.0)
+        assert m["env/all/ac_tokens_wrong_mean"] == pytest.approx(15.0)
+        assert m["env/all/len_wrong_over_correct"] == pytest.approx(3.0)
+        # 1 of 4 episodes had context_overflow
+        assert m["env/all/context_overflow"] == pytest.approx(0.25)
+        assert m["env/all/frac_truncated"] == pytest.approx(0.25)
+
+    def test_no_fake_frac_truncated_when_stop_reason_absent(self) -> None:
+        tg = TrajectoryGroup(
+            trajectories_G=[_make_traj([[1, 2, 3]], reward=1.0)],
+            final_rewards_G=[0.0],
+            metrics_G=[{}],
+        )
+        assert tg.trajectories_G[0].transitions[0].ac.stop_reason is None
+        m = compute_trajectory_metrics([tg], [[]])
+        assert "env/all/frac_truncated" not in m
+
+    def test_verifiers_env_truncation_propagation(self) -> None:
+        vf = pytest.importorskip("verifiers.v1")
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        def _make_ep(
+            finish_reason: str | None = None,
+            stop_condition: str | None = None,
+            include_call: bool = True,
+        ) -> Any:
+            nodes = [
+                vf.MessageNode(
+                    parent=None,
+                    message=vf.UserMessage(content="q"),
+                    sampled=False,
+                    token_ids=[1, 2],
+                    mask=[False, False],
+                ),
+                vf.MessageNode(
+                    parent=0,
+                    message=vf.AssistantMessage(content="a"),
+                    sampled=True,
+                    token_ids=[3, 4, 5],
+                    mask=[False, True, True],
+                    logprobs=[-0.1, -0.2],
+                ),
+            ]
+            calls = [vf.ModelCall(node=1, finish_reason=finish_reason)] if include_call else []
+            trace = vf.Trace(
+                task=vf.TraceTask(type="Task", data=vf.TaskData.model_validate({"idx": 0})),
+                agent=vf.AgentInfo(config=vf.AgentConfig.model_validate({})),
+                nodes=nodes,
+                calls=calls,
+                stop_condition=stop_condition,
+                is_completed=True,
+                ok=True,
+            )
+            return vf.Episode(task=trace.task, traces=[trace], ok=True)
+
+        # 1. Mixed length-truncated + normal-stop episodes -> accurate frac_truncated = 0.5
+        tg_known = convert_episodes_to_trajectory_group(
+            [_make_ep(finish_reason="length"), _make_ep(finish_reason="stop")]
+        )
+        assert tg_known.trajectories_G[0].transitions[0].ac.stop_reason == "length"
+        assert tg_known.trajectories_G[0].stop_reason == "length"
+        assert tg_known.trajectories_G[1].transitions[0].ac.stop_reason == "stop"
+        m_known = compute_trajectory_metrics([tg_known], [[]])
+        assert m_known["env/all/frac_truncated"] == pytest.approx(0.5)
+
+        # 2. Unknown stop/finish signal -> stop_reason=None, NO fake 0.0 emitted
+        tg_unknown = convert_episodes_to_trajectory_group(
+            [_make_ep(include_call=False, stop_condition=None)]
+        )
+        assert tg_unknown.trajectories_G[0].transitions[0].ac.stop_reason is None
+        assert tg_unknown.trajectories_G[0].stop_reason is None
+        m_unknown = compute_trajectory_metrics([tg_unknown], [[]])
+        assert "env/all/frac_truncated" not in m_unknown
+
+        # 3. Context overflow stop_condition -> context_overflow & frac_truncated = 1.0
+        tg_overflow = convert_episodes_to_trajectory_group(
+            [_make_ep(include_call=False, stop_condition="prompt_too_long")]
+        )
+        assert tg_overflow.trajectories_G[0].stop_reason == "context_overflow"
+        m_overflow = compute_trajectory_metrics([tg_overflow], [[]])
+        assert m_overflow["env/all/frac_truncated"] == pytest.approx(1.0)
+
+    def test_z_loss_total_token_weighting_and_perf_metrics_eval_exclusion(self) -> None:
+        r1 = tinker.ForwardBackwardOutput(
+            loss_fn_output_type="rl",
+            loss_fn_outputs=[],
+            metrics={"loss:sum": 10.0, "z_loss:mean": 1.0, "mis_seq_masked_frac:mean": 0.2},
+        )
+        r2 = tinker.ForwardBackwardOutput(
+            loss_fn_output_type="rl",
+            loss_fn_outputs=[],
+            metrics={"loss:sum": 30.0, "z_loss:mean": 5.0, "mis_seq_masked_frac:mean": 0.6},
+        )
+        # Action tokens: [10, 30] -> action-weighted mean of mis_seq_masked_frac = (0.2*10+0.6*30)/40 = 0.5
+        # Total tokens:  [100, 100] -> total-token-weighted mean of z_loss = (1*100+5*100)/200 = 3.0
+        out = aggregate_fwd_bwd_metrics(
+            [r1, r2],
+            action_tokens_per_call=[10, 30],
+            total_tokens_per_call=[100, 100],
+        )
+        assert out["optim/z_loss"] == pytest.approx(3.0)
+        assert out["optim/mis_seq_masked_frac"] == pytest.approx(0.5)
+        assert out["loss/per_action_token"] == pytest.approx(1.0)
+
+        # Fallback without total_tokens_per_call still weights z_loss by action_tokens_per_call
+        out_fb = aggregate_fwd_bwd_metrics([r1, r2], action_tokens_per_call=[10, 30])
+        assert out_fb["optim/z_loss"] == pytest.approx(4.0)
+
+        # compute_perf_metrics excludes time/run_evals and uses pre-filter sampling_action_tokens
+        pm = compute_perf_metrics(
+            {
+                "batch/total_tokens": 200.0,
+                "batch/action_tokens": 50.0,
+                "time/total": 12.0,
+                "time/run_evals": 10.0,
+                "time/sampling": 2.0,
+            },
+            sampling_action_tokens=160,
+        )
+        assert pm["perf/tokens_per_sec"] == pytest.approx(100.0)
+        assert pm["perf/action_tokens_per_sec"] == pytest.approx(25.0)
+        assert pm["perf/sample_tokens_per_sec"] == pytest.approx(80.0)
+
+    def test_train_step_passes_total_tokens_per_call_for_z_loss(self) -> None:
+        class _ImmediateFuture:
+            def __init__(self, value: Any):
+                self._value = value
+
+            async def result_async(self) -> Any:
+                return self._value
+
+        class _FakeTrainingClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def forward_backward_async(
+                self, batch: list[tinker.Datum], loss_fn: Any, loss_fn_config: Any = None
+            ) -> _ImmediateFuture:
+                idx = self.calls
+                self.calls += 1
+                outputs = [
+                    {"logprobs": TensorData.from_torch(torch.zeros(d.model_input.length))}
+                    for d in batch
+                ]
+                return _ImmediateFuture(
+                    tinker.ForwardBackwardOutput(
+                        loss_fn_output_type="rl",
+                        loss_fn_outputs=outputs,
+                        metrics={"loss:sum": 2.0, "z_loss:mean": 1.0 if idx == 0 else 5.0},
+                    )
+                )
+
+            async def optim_step_async(self, adam_params: Any) -> _ImmediateFuture:
+                return _ImmediateFuture(tinker.OptimStepResponse(metrics={"grad_norm": 1.0}))
+
+        # Datum 1: 10 total tokens, 1 action token; Datum 2: 10 total tokens, 9 action tokens
+        d1 = _make_datum([-0.5] * 10, [0.0] * 9 + [1.0], [0.0] * 9 + [1.0])
+        d2 = _make_datum([-0.5] * 10, [0.0] + [1.0] * 9, [0.0] + [-1.0] * 9)
+        m: dict[str, Any] = {}
+        asyncio.run(
+            train_step(
+                data_D=[d1, d2],
+                training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                learning_rate=1e-5,
+                num_substeps=2,
+                loss_fn="importance_sampling",
+                metrics=m,
+            )
+        )
+        # Equal total tokens (10 vs 10) -> z_loss == 3.0 (action-weighted would have been 4.6)
+        assert m["optim/z_loss"] == pytest.approx(3.0)
+
+    def test_distillation_wires_training_entropies(self) -> None:
+        from tinker_cookbook.distillation import train_on_policy as dop
+
+        class _ImmediateFuture:
+            def __init__(self, value: Any):
+                self._value = value
+
+            async def result_async(self) -> Any:
+                return self._value
+
+        class _FakeTrainingClient:
+            async def forward_backward_async(
+                self, batch: list[tinker.Datum], loss_fn: Any, loss_fn_config: Any = None
+            ) -> _ImmediateFuture:
+                outputs = [
+                    {
+                        "logprobs": TensorData.from_torch(torch.tensor([-0.5, -0.5])),
+                        "entropy": TensorData.from_torch(torch.tensor([0.2, 0.8])),
+                    }
+                    for _ in batch
+                ]
+                return _ImmediateFuture(
+                    tinker.ForwardBackwardOutput(
+                        loss_fn_output_type="rl",
+                        loss_fn_outputs=outputs,
+                        metrics={"loss:sum": 1.0},
+                    )
+                )
+
+            async def optim_step_async(self, adam_params: Any) -> _ImmediateFuture:
+                return _ImmediateFuture(tinker.OptimStepResponse(metrics={"grad_norm": 1.0}))
+
+            async def save_weights_and_get_sampling_client_async(self) -> Any:
+                return object()
+
+        class _FakeCheckpointMgr:
+            def should_save_periodic(self, step: int) -> bool:
+                return False
+
+        class _FakeTokenizer:
+            def decode(self, tokens: list[int]) -> str:
+                return "x"
+
+        tg = TrajectoryGroup(
+            trajectories_G=[
+                _make_traj([[10, 11]], ob_tokens=[1], reward=1.0),
+                _make_traj([[12, 13]], ob_tokens=[1], reward=0.0),
+            ],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        cfg = dop.Config(
+            learning_rate=1e-5,
+            dataset_configs=[],
+            model_name="dummy",
+            recipe_name="test",
+            max_tokens=16,
+            kl_penalty_coef=0.0,
+            log_path="/tmp/test_dop",
+        )
+        _, metrics = asyncio.run(
+            dop.do_train_step_and_get_sampling_client(
+                config=cfg,
+                i_batch=0,
+                training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                checkpoint_mgr=_FakeCheckpointMgr(),  # type: ignore[arg-type]
+                service_client=None,  # type: ignore[arg-type]
+                tokenizer=_FakeTokenizer(),  # type: ignore[arg-type]
+                env_group_builders_P=[_TaggedBuilder([])],
+                trajectory_groups_P=[tg],
+                dataset_indices_P=[0],
+                teacher_clients=[],
+            )
+        )
+        assert metrics["entropy/all/mean"] == pytest.approx(0.5)
+        assert metrics["optim/entropy"] == pytest.approx(0.5)
+
+    def test_sync_training_preserves_prefilter_repro_and_sampling_tokens(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from tinker_cookbook.rl import train as rl_train
+
+        # Group 0: collapsed identical responses + constant reward (will be filtered out!)
+        g_const = TrajectoryGroup(
+            trajectories_G=[
+                _make_traj([[10, 11, 12, 13]], ob_tokens=[1, 2], reward=0.0),
+                _make_traj([[10, 11, 12, 13]], ob_tokens=[1, 2], reward=0.0),
+            ],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        # Group 1: diverse responses + mixed reward (kept for training)
+        g_mixed = TrajectoryGroup(
+            trajectories_G=[
+                _make_traj([[20, 21]], ob_tokens=[3, 4], reward=1.0),
+                _make_traj([[30, 31]], ob_tokens=[3, 4], reward=0.0),
+            ],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        expected_hash = compute_batch_prompt_hash([g_const, g_mixed])
+        expected_unique = compute_group_unique_response_frac([g_const, g_mixed])
+        assert expected_unique == pytest.approx(0.75)
+        # Pre-filter action tokens: g_const has 8, g_mixed has 4 -> 12 total
+        assert expected_hash != compute_batch_prompt_hash([g_mixed])
+
+        builders = [_TaggedBuilder(["g0"]), _TaggedBuilder(["g1"])]
+        rollout_map = {builders[0]: g_const, builders[1]: g_mixed}
+
+        async def _fake_rollout(sampling_client: Any, builder: Any, **kwargs: Any) -> TrajectoryGroup:
+            return rollout_map[builder]
+
+        monkeypatch.setattr(rl_train, "do_group_rollout_and_filter_constant_reward", _fake_rollout)
+        monkeypatch.setattr(rl_train, "print_group", lambda *a, **kw: None)
+
+        class _ImmediateFuture:
+            def __init__(self, value: Any):
+                self._value = value
+
+            async def result_async(self) -> Any:
+                return self._value
+
+        class _FakeTrainingClient:
+            async def forward_backward_async(
+                self, batch: list[tinker.Datum], loss_fn: Any, loss_fn_config: Any = None
+            ) -> _ImmediateFuture:
+                outputs = [
+                    {"logprobs": TensorData.from_torch(torch.full((d.model_input.length,), -0.5))}
+                    for d in batch
+                ]
+                return _ImmediateFuture(
+                    tinker.ForwardBackwardOutput(
+                        loss_fn_output_type="rl", loss_fn_outputs=outputs, metrics={"loss:sum": 1.0}
+                    )
+                )
+
+            async def optim_step_async(self, adam_params: Any) -> _ImmediateFuture:
+                return _ImmediateFuture(tinker.OptimStepResponse(metrics={"grad_norm": 1.0}))
+
+            async def save_weights_and_get_sampling_client_async(self) -> Any:
+                return object()
+
+        class _FakeCheckpointMgr:
+            def should_save_periodic(self, step: int) -> bool:
+                return False
+
+            async def maybe_save_rolling_async(self, **kwargs: Any) -> None:
+                return None
+
+        class _FakeDataset:
+            def get_batch(self, idx: int) -> list[EnvGroupBuilder]:
+                return builders
+
+            def on_batch_complete(self, *args: Any) -> None:
+                return None
+
+        logged: list[dict[str, Any]] = []
+
+        class _FakeLogger:
+            store = None
+
+            def log_metrics(self, m: dict[str, Any], step: int) -> None:
+                logged.append(dict(m))
+
+        cfg = rl_train.Config(
+            learning_rate=1e-5,
+            dataset_builder=None,  # type: ignore[arg-type]
+            model_name="dummy",
+            recipe_name="test",
+            max_tokens=16,
+            log_path=str(tmp_path / "sync_run"),
+            eval_every=0,
+            num_groups_to_log=0,
+            rollout_json_export=False,
+            remove_constant_reward_groups=True,
+        )
+        asyncio.run(
+            rl_train.do_sync_training(
+                start_batch=0,
+                end_batch=1,
+                num_batches=1,
+                config=cfg,
+                training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                kl_reference_client=None,
+                evaluators=[],
+                dataset=_FakeDataset(),  # type: ignore[arg-type]
+                ml_logger=_FakeLogger(),  # type: ignore[arg-type]
+                tokenizer=None,  # type: ignore[arg-type]
+                checkpoint_mgr=_FakeCheckpointMgr(),  # type: ignore[arg-type]
+            )
+        )
+        assert len(logged) == 1
+        row = logged[0]
+        assert row["repro/batch_prompt_hash"] == expected_hash
+        assert row["repro/group_unique_response_frac"] == pytest.approx(0.75)
+        # Post-filter batch/action_tokens is 4 (only g_mixed), while sampling generated 12 tokens
+        assert row["batch/action_tokens"] == pytest.approx(4.0)
+        assert row["perf/sample_tokens_per_sec"] == pytest.approx(12.0 / row["time/sampling"], rel=1e-4)

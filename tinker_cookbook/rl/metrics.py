@@ -14,6 +14,7 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import tinker
 import torch
 
@@ -63,8 +64,10 @@ def compute_kl_sample_train(
 
     seq_log_ppl_abs_diffs: list[float] = []
     seq_geo_ratios: list[float] = []
+    seq_ratios: list[float] = []
     seq_active_advs: list[float] = []
     veto_seqs = 0
+    pos_extreme_seqs = 0
     num_seqs = 0
 
     has_entropies = (
@@ -90,11 +93,17 @@ def compute_kl_sample_train(
 
         num_seqs += 1
         mean_delta = delta.mean().item()
+        sum_delta = delta.sum().item()
         seq_log_ppl_abs_diffs.append(abs(-mean_delta))
         seq_geo_ratio = math.exp(max(-_EXP_CLAMP, min(_EXP_CLAMP, mean_delta)))
         seq_geo_ratios.append(seq_geo_ratio)
-        if bool((delta.abs() > _VETO_LOG_RATIO_THRESHOLD).any().item()):
+        seq_ratio = math.exp(max(-_EXP_CLAMP, min(_EXP_CLAMP, sum_delta)))
+        seq_ratios.append(seq_ratio)
+        # Canonical one-sided lower tail veto (rho_t < 1e-4) and separate upper tail (rho_t > 1e4).
+        if bool((delta < -_VETO_LOG_RATIO_THRESHOLD).any().item()):
             veto_seqs += 1
+        if bool((delta > _VETO_LOG_RATIO_THRESHOLD).any().item()):
+            pos_extreme_seqs += 1
 
         if "advantages" in datum.loss_fn_inputs:
             adv_actions = datum.loss_fn_inputs["advantages"].to_torch().to(torch.float64)[
@@ -124,17 +133,21 @@ def compute_kl_sample_train(
 
     kl_sample_train_v1 = flat_diffs.mean().item()
     kl_sample_train_v2 = 0.5 * (flat_diffs**2).mean().item()
-    kl_k3 = (ratios - 1.0 - flat_delta_clamped).mean().item()
-    kl_k3_over_k2 = kl_k3 / (kl_sample_train_v2 + _EPS)
+    # Schulman k3: only upper-clamp before expm1 to avoid overflow on +delta
+    # while keeping exact linear growth on large negative deltas and avoiding
+    # catastrophic cancellation near 0.
+    d_upper = flat_delta.clamp(max=_EXP_CLAMP)
+    kl_k3 = (torch.expm1(d_upper) - d_upper).mean().item()
+    kl_k3_over_k2 = (kl_k3 + _EPS) / (kl_sample_train_v2 + _EPS)
 
     token_mult_prob_error = torch.exp(flat_abs_delta.clamp(max=_EXP_CLAMP)).mean().item()
     ppl_ratio = math.exp(max(-_EXP_CLAMP, min(_EXP_CLAMP, -flat_delta.mean().item())))
     log_ppl_abs_diff = sum(seq_log_ppl_abs_diffs) / num_seqs
 
-    # Non-negative Pearson chi-square divergence E[(r - 1)^2] (never negative on
-    # finite batches or geometric-mean sequence ratios where E[r] != 1).
+    # Non-negative Pearson chi-square divergence E[(r - 1)^2].
+    # chi2_seq uses canonical sequence product ratio exp(sum_t delta_t) (Liu et al. 2025).
     chi2_token = ((ratios - 1.0) ** 2).mean().item()
-    chi2_seq = sum((s - 1.0) ** 2 for s in seq_geo_ratios) / num_seqs
+    chi2_seq = sum((r - 1.0) ** 2 for r in seq_ratios) / num_seqs
     ratio_sum = ratios.sum().item()
     ratio_sq_sum = (ratios**2).sum().item()
     ess_ratio = (
@@ -161,7 +174,7 @@ def compute_kl_sample_train(
         "mismatch_kl/all/mean": kl_k3,
         "is/kl_k3_over_k2": kl_k3_over_k2,
         "is/token_mult_prob_error": token_mult_prob_error,
-        "is/log_ratio_abs_p99": torch.quantile(flat_abs_delta, 0.99).item(),
+        "is/log_ratio_abs_p99": float(np.quantile(flat_abs_delta.detach().cpu().numpy(), 0.99)),
         "is/log_ratio_abs_max": flat_abs_delta.max().item(),
         "is/log_ratio_std": flat_delta.std(unbiased=False).item(),
         "is/ppl_ratio": ppl_ratio,
@@ -169,13 +182,15 @@ def compute_kl_sample_train(
         "is/ratio_mean": ratios.mean().item(),
         "is/ratio_std": ratios.std(unbiased=False).item(),
         "is/ratio_min": ratios.min().item(),
-        "is/ratio_p99": torch.quantile(ratios, 0.99).item(),
+        "is/ratio_p99": float(np.quantile(ratios.detach().cpu().numpy(), 0.99)),
         "is/ratio_max": ratios.max().item(),
         "is/chi2_token": chi2_token,
         "is/chi2_seq": chi2_seq,
         "is/ess_ratio": ess_ratio,
         "is/veto_seq_frac": veto_seqs / num_seqs,
+        "is/pos_extreme_seq_frac": pos_extreme_seqs / num_seqs,
         "repro/logprob_exact_match_frac": (flat_abs_delta < 1e-6).to(torch.float64).mean().item(),
+        "repro/logprob_zero_ulp_frac": (flat_abs_delta == 0.0).to(torch.float64).mean().item(),
         # Policy NLL & GSPO sequence ratios
         "optim/sample_nll": sample_nll,
         "optim/train_nll": train_nll,
@@ -222,18 +237,61 @@ def compute_kl_sample_train(
         metrics["adv/frac_pos"] = (flat_adv > 0).to(torch.float64).mean().item()
         metrics["adv/frac_neg"] = (flat_adv < 0).to(torch.float64).mean().item()
 
+        active_mask = flat_adv != 0
+        cov_mask = active_mask
+
+        # DAPO asymmetric clipping for PPO / CISPO on active tokens (mask > 0 & adv != 0)
+        if loss_fn in ("ppo", "cispo"):
+            cfg = loss_fn_config or {}
+            defaults = _PPO_DEFAULTS if loss_fn == "ppo" else _CISPO_DEFAULTS
+            raw_clip_low = cfg.get("clip_low_threshold")
+            raw_clip_high = cfg.get("clip_high_threshold")
+            clip_low = float(defaults["clip_low_threshold"] if raw_clip_low is None else raw_clip_low)
+            clip_high = float(
+                defaults["clip_high_threshold"] if raw_clip_high is None else raw_clip_high
+            )
+            if bool(active_mask.any().item()):
+                r_active = ratios[active_mask]
+                a_active = flat_adv[active_mask]
+                if loss_fn == "ppo":
+                    clip_high_mask = (r_active > clip_high) & (a_active > 0)
+                    clip_low_mask = (r_active < clip_low) & (a_active < 0)
+                    # PPO zeros gradient on clipped tokens; exclude them from entropy_cov.
+                    unclipped_full = torch.zeros_like(active_mask)
+                    unclipped_full[active_mask] = ~(clip_high_mask | clip_low_mask)
+                    cov_mask = unclipped_full
+                else:
+                    clip_high_mask = r_active > clip_high
+                    clip_low_mask = r_active < clip_low
+                metrics["optim/clip_high_frac"] = clip_high_mask.to(torch.float64).mean().item()
+                metrics["optim/clip_low_frac"] = clip_low_mask.to(torch.float64).mean().item()
+                metrics["optim/clipfrac"] = (
+                    (clip_high_mask | clip_low_mask).to(torch.float64).mean().item()
+                )
+            else:
+                metrics["optim/clipfrac"] = 0.0
+                metrics["optim/clip_high_frac"] = 0.0
+                metrics["optim/clip_low_frac"] = 0.0
+
         # Cui et al. (2025) Entropy Mechanism: Cov(logp_train, A) & top-0.02% positive share
-        lp_centered = flat_training_logprobs - flat_training_logprobs.mean()
-        adv_centered = flat_adv - flat_adv.mean()
-        cov_tokens = lp_centered * adv_centered
-        metrics["optim/entropy_cov"] = cov_tokens.mean().item()
-        pos_cov = cov_tokens.clamp(min=0.0)
-        pos_cov_sum = pos_cov.sum().item()
-        if pos_cov_sum > 0.0:
-            k_002 = max(1, int(math.ceil(0.0002 * pos_cov.numel())))
-            top_cov_sum = torch.topk(pos_cov, k_002).values.sum().item()
-            metrics["optim/entropy_cov_top002_share"] = top_cov_sum / pos_cov_sum
+        # restricted to gradient-bearing active (and for PPO, unclipped) tokens.
+        if bool(cov_mask.any().item()):
+            lp_cov = flat_training_logprobs[cov_mask]
+            adv_cov = flat_adv[cov_mask]
+            lp_centered = lp_cov - lp_cov.mean()
+            adv_centered = adv_cov - adv_cov.mean()
+            cov_tokens = lp_centered * adv_centered
+            metrics["optim/entropy_cov"] = cov_tokens.mean().item()
+            pos_cov = cov_tokens.clamp(min=0.0)
+            pos_cov_sum = pos_cov.sum().item()
+            if pos_cov_sum > 0.0:
+                k_002 = max(1, int(math.ceil(0.0002 * pos_cov.numel())))
+                top_cov_sum = torch.topk(pos_cov, k_002).values.sum().item()
+                metrics["optim/entropy_cov_top002_share"] = top_cov_sum / pos_cov_sum
+            else:
+                metrics["optim/entropy_cov_top002_share"] = 0.0
         else:
+            metrics["optim/entropy_cov"] = 0.0
             metrics["optim/entropy_cov_top002_share"] = 0.0
 
         # Qwen3 GSPO sequence-level clip fraction on active sequences
@@ -249,32 +307,6 @@ def compute_kl_sample_train(
             metrics["optim/seq_clipfrac"] = seq_clipped / len(active_seq_pairs)
         else:
             metrics["optim/seq_clipfrac"] = 0.0
-
-        # DAPO asymmetric clipping for PPO / CISPO on active tokens (mask > 0 & adv != 0)
-        if loss_fn in ("ppo", "cispo"):
-            cfg = loss_fn_config or {}
-            defaults = _PPO_DEFAULTS if loss_fn == "ppo" else _CISPO_DEFAULTS
-            clip_low = float(cfg.get("clip_low_threshold", defaults["clip_low_threshold"]))
-            clip_high = float(cfg.get("clip_high_threshold", defaults["clip_high_threshold"]))
-            active_mask = flat_adv != 0
-            if bool(active_mask.any().item()):
-                r_active = ratios[active_mask]
-                a_active = flat_adv[active_mask]
-                if loss_fn == "ppo":
-                    clip_high_mask = (r_active > clip_high) & (a_active > 0)
-                    clip_low_mask = (r_active < clip_low) & (a_active < 0)
-                else:
-                    clip_high_mask = r_active > clip_high
-                    clip_low_mask = r_active < clip_low
-                metrics["optim/clip_high_frac"] = clip_high_mask.to(torch.float64).mean().item()
-                metrics["optim/clip_low_frac"] = clip_low_mask.to(torch.float64).mean().item()
-                metrics["optim/clipfrac"] = (
-                    (clip_high_mask | clip_low_mask).to(torch.float64).mean().item()
-                )
-            else:
-                metrics["optim/clipfrac"] = 0.0
-                metrics["optim/clip_high_frac"] = 0.0
-                metrics["optim/clip_low_frac"] = 0.0
 
     # Strip any non-finite values (e.g. from diverged logprobs) so metrics.jsonl
     # stays strictly RFC-8259 JSON-compliant for orjson / dashboard readers.
@@ -403,8 +435,8 @@ async def incorporate_kl_penalty(
     ]
     flat_d = torch.cat(action_diffs)
     k2 = 0.5 * (flat_d**2).mean().item()
-    neg_d_clamped = (-flat_d).clamp(-_EXP_CLAMP, _EXP_CLAMP)
-    k3 = (torch.exp(neg_d_clamped) - 1.0 - neg_d_clamped).mean().item()
+    neg_d_upper = (-flat_d).clamp(max=_EXP_CLAMP)
+    k3 = (torch.expm1(neg_d_upper) - neg_d_upper).mean().item()
 
     return {
         k: v
@@ -412,7 +444,7 @@ async def incorporate_kl_penalty(
             "kl_policy_base": float(avg_logp_diff),
             "kl_policy_base_k2": k2,
             "kl_policy_base_k3": k3,
-            "kl_policy_base_k3_over_k2": k3 / (max(k2, 0.0) + _EPS),
+            "kl_policy_base_k3_over_k2": (k3 + _EPS) / (max(k2, 0.0) + _EPS),
         }.items()
         if _is_finite_number(v)
     }
@@ -504,10 +536,14 @@ def _extract_output_loss_sum(output: dict[str, Any]) -> float | None:
     return None
 
 
+_TOTAL_TOKEN_WEIGHTED_FWD_BWD_KEYS: frozenset[str] = frozenset({"optim/z_loss"})
+
+
 def aggregate_fwd_bwd_metrics(
     fwd_bwd_results: Sequence[tinker.ForwardBackwardOutput],
     action_tokens_per_call: Sequence[int] | None = None,
     total_action_tokens: int | None = None,
+    total_tokens_per_call: Sequence[int] | None = None,
     *,
     loss_scale_per_call: Sequence[float] | None = None,
     loss_is_token_normalized: bool = False,
@@ -525,7 +561,9 @@ def aggregate_fwd_bwd_metrics(
     - Forwards server-provided scalar metrics (e.g. ``z_loss:mean`` -> ``optim/z_loss``,
       ``logit_max_abs:max`` -> ``optim/logit_max_abs``), reducing ``:max`` / ``_max``
       by max, ``:min`` / ``_min`` by min, ``:sum`` by sum, and ``:mean`` / default
-      by action-token-weighted mean (or unweighted mean if token weights are absent).
+      by action-token-weighted mean (or total-token-weighted mean for full-sequence
+      metrics such as ``optim/z_loss`` when ``total_tokens_per_call`` is provided,
+      falling back to action tokens or unweighted mean when absent).
     """
     if not fwd_bwd_results:
         return {}
@@ -533,6 +571,10 @@ def aggregate_fwd_bwd_metrics(
     weights: list[float] | None = None
     if action_tokens_per_call is not None and len(action_tokens_per_call) == len(fwd_bwd_results):
         weights = [float(max(0, w)) for w in action_tokens_per_call]
+
+    total_weights: list[float] | None = None
+    if total_tokens_per_call is not None and len(total_tokens_per_call) == len(fwd_bwd_results):
+        total_weights = [float(max(0, w)) for w in total_tokens_per_call]
 
     scales: list[float] | None = None
     if loss_scale_per_call is not None and len(loss_scale_per_call) == len(fwd_bwd_results):
@@ -546,18 +588,18 @@ def aggregate_fwd_bwd_metrics(
 
     for idx, res in enumerate(fwd_bwd_results):
         res_metrics = res.metrics or {}
-        weight = weights[idx] if weights is not None else 1.0
+        action_weight = weights[idx] if weights is not None else 1.0
         scale = scales[idx] if scales is not None else 1.0
 
         # Extract loss:sum from result.metrics, falling back to per-datum outputs
         if "loss:sum" in res_metrics and _is_finite_number(res_metrics["loss:sum"]):
-            loss_entries.append((float(res_metrics["loss:sum"]), weight, scale))
+            loss_entries.append((float(res_metrics["loss:sum"]), action_weight, scale))
         elif res.loss_fn_outputs:
             per_datum_losses = [
                 v for out in res.loss_fn_outputs if (v := _extract_output_loss_sum(out)) is not None
             ]
             if per_datum_losses:
-                loss_entries.append((sum(per_datum_losses), weight, scale))
+                loss_entries.append((sum(per_datum_losses), action_weight, scale))
 
         for raw_key, raw_val in res_metrics.items():
             if raw_key == "loss:sum" or not _is_finite_number(raw_val):
@@ -585,9 +627,14 @@ def aggregate_fwd_bwd_metrics(
                     agg = "mean"
 
             target_key = _namespace_optim_key(clean_base)
+            key_weight = (
+                total_weights[idx]
+                if target_key in _TOTAL_TOKEN_WEIGHTED_FWD_BWD_KEYS and total_weights is not None
+                else action_weight
+            )
             if target_key not in grouped:
                 grouped[target_key] = (agg, [])
-            grouped[target_key][1].append((val, weight))
+            grouped[target_key][1].append((val, key_weight))
 
     out: dict[str, float] = {}
     if loss_entries:
@@ -807,8 +854,20 @@ def compute_batch_prompt_hash(trajectory_groups_P: Sequence[TrajectoryGroup]) ->
     return int(hasher.hexdigest()[:13], 16)
 
 
-def compute_perf_metrics(metrics: dict[str, Any]) -> dict[str, float]:
-    """Compute token throughput (``perf/*``) and straggler ratio from timing & batch metrics."""
+def compute_perf_metrics(
+    metrics: dict[str, Any],
+    *,
+    sampling_action_tokens: int | float | None = None,
+) -> dict[str, float]:
+    """Compute token throughput (``perf/*``) and straggler ratio from timing & batch metrics.
+
+    When ``time/run_evals`` (or ``time/run_evaluations_parallel``) is present, it
+    is subtracted from ``time/total`` before computing ``perf/tokens_per_sec`` and
+    ``perf/action_tokens_per_sec`` so periodic eval steps do not distort training
+    throughput. When ``sampling_action_tokens`` (pre-filter generated tokens) is
+    provided, ``perf/sample_tokens_per_sec`` uses it instead of post-filter
+    ``batch/action_tokens``.
+    """
     out: dict[str, float] = {}
     total_tokens = float(metrics.get("batch/total_tokens", 0.0))
     action_tokens = float(metrics.get("batch/action_tokens", 0.0))
@@ -816,6 +875,11 @@ def compute_perf_metrics(metrics: dict[str, Any]) -> dict[str, float]:
     t_total = metrics.get("time/total", metrics.get("time/step"))
     if _is_finite_number(t_total) and float(t_total) > 0.0:
         t_total_f = float(t_total)
+        t_eval = metrics.get("time/run_evals", metrics.get("time/run_evaluations_parallel"))
+        if _is_finite_number(t_eval) and float(t_eval) > 0.0:
+            t_net = t_total_f - float(t_eval)
+            if t_net > 0.0:
+                t_total_f = t_net
         out["perf/tokens_per_sec"] = total_tokens / t_total_f
         out["perf/action_tokens_per_sec"] = action_tokens / t_total_f
 
@@ -831,7 +895,12 @@ def compute_perf_metrics(metrics: dict[str, Any]) -> dict[str, float]:
 
     t_sample = metrics.get("time/sampling", metrics.get("time/sampling_time_max"))
     if _is_finite_number(t_sample) and float(t_sample) > 0.0:
-        out["perf/sample_tokens_per_sec"] = action_tokens / float(t_sample)
+        sample_toks = (
+            float(sampling_action_tokens)
+            if sampling_action_tokens is not None and _is_finite_number(sampling_action_tokens)
+            else float(metrics.get("batch/sampling_action_tokens", action_tokens))
+        )
+        out["perf/sample_tokens_per_sec"] = sample_toks / float(t_sample)
 
     if "time/sampling_straggler_ratio" not in metrics:
         t_max = metrics.get("time/sampling_time_max")

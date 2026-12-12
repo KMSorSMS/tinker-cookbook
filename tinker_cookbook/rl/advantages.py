@@ -213,11 +213,12 @@ def compute_group_turn_advantages(
         for i in valid_indices
     }
     valid_vals = [ref_scalars[i] for i in valid_indices]
-    group_mean = sum(valid_vals) / len(valid_vals) if valid_vals else 0.0
+    all_constant = bool(valid_vals) and all(v == valid_vals[0] for v in valid_vals)
+    group_mean = valid_vals[0] if all_constant else (sum(valid_vals) / len(valid_vals) if valid_vals else 0.0)
     if cfg.std_norm == "group" and len(valid_vals) >= 2:
-        var = sum((v - group_mean) ** 2 for v in valid_vals) / len(valid_vals)
+        var = 0.0 if all_constant else sum((v - group_mean) ** 2 for v in valid_vals) / len(valid_vals)
         group_std = math.sqrt(max(var, 0.0))
-        group_degenerate = all(v == valid_vals[0] for v in valid_vals) or group_std <= _DEGENERATE_STD_EPS
+        group_degenerate = all_constant or group_std <= _DEGENERATE_STD_EPS
     else:
         group_std = 1.0
         group_degenerate = False
@@ -236,11 +237,13 @@ def compute_group_turn_advantages(
                 b_i = group_mean
             else:
                 # Leave-One-Out baseline (RLOO): mean of all OTHER valid trajectories in group
-                b_i = (sum(valid_vals) - ref_scalars[i]) / (len(valid_vals) - 1)
+                b_i = valid_vals[0] if all_constant else (sum(valid_vals) - ref_scalars[i]) / (len(valid_vals) - 1)
             if dense_rewards:
-                adv_t = [g - b_i for g in raw_g]
+                adv_t = [0.0 if abs(g - b_i) < 1e-12 else (g - b_i) for g in raw_g]
             else:
-                centered = total_rewards_G[i] - b_i
+                centered = 0.0 if all_constant else (total_rewards_G[i] - b_i)
+                if abs(centered) < 1e-12:
+                    centered = 0.0
                 if cfg.turn_discount == 1.0:
                     adv_t = [centered] * num_t
                 else:

@@ -408,10 +408,15 @@ class _RolloutRun:
             ac_with_logprobs = await self._sample(budget)
 
             # 5. Step the env and record the transition.
+            step_extra: ActionExtra = (
+                ActionExtra(stop_reason=ac_with_logprobs.stop_reason)
+                if ac_with_logprobs.stop_reason is not None
+                else ActionExtra()
+            )
             async with trace.scope_span("env_step"):
                 step_result = await self.env.step(
                     ac_with_logprobs.tokens,
-                    extra=ActionExtra(stop_reason=ac_with_logprobs.stop_reason),
+                    extra=step_extra,
                 )
             transition = Transition(
                 ob=self.ob,

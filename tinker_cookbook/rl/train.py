@@ -53,7 +53,11 @@ from tinker_cookbook.rl.data_processing import (
     scale_datum_advantages,
 )
 from tinker_cookbook.rl.dynamic_sampling import DynamicSamplingConfig, DynamicSamplingPool
-from tinker_cookbook.rl.metric_util import RLTestSetEvaluator, compute_trajectory_metrics
+from tinker_cookbook.rl.metric_util import (
+    RLTestSetEvaluator,
+    compute_group_unique_response_frac,
+    compute_trajectory_metrics,
+)
 from tinker_cookbook.rl.metrics import (
     aggregate_fwd_bwd_metrics,
     aggregate_optim_metrics,
@@ -332,6 +336,10 @@ def _count_action_tokens(data_D: Sequence[tinker.Datum]) -> int:
     return sum(int((datum.loss_fn_inputs["mask"].to_torch() > 0).sum().item()) for datum in data_D)
 
 
+def _count_total_tokens(data_D: Sequence[tinker.Datum]) -> int:
+    return sum(datum.model_input.length for datum in data_D)
+
+
 def _aggregate_streaming_kl_base_metrics(
     entries: Sequence[tuple[dict[str, float], int]],
 ) -> dict[str, float]:
@@ -349,7 +357,7 @@ def _aggregate_streaming_kl_base_metrics(
         else:
             out[key] = sum(v for v, _ in present) / len(present)
     if "kl_policy_base_k3" in out and "kl_policy_base_k2" in out:
-        out["kl_policy_base_k3_over_k2"] = out["kl_policy_base_k3"] / (
+        out["kl_policy_base_k3_over_k2"] = (out["kl_policy_base_k3"] + 1e-8) / (
             out["kl_policy_base_k2"] + 1e-8
         )
     return out
@@ -488,7 +496,9 @@ async def train_step(
     all_have_entropies = True
     fwd_bwd_results: list[tinker.ForwardBackwardOutput] = []
     fwd_bwd_action_tokens: list[int] = []
+    fwd_bwd_total_tokens: list[int] = []
     action_tokens_per_batch: list[int] = [_count_action_tokens(b) for b in batches]
+    total_tokens_per_batch: list[int] = [_count_total_tokens(b) for b in batches]
     optim_metrics_list: list[dict[str, float] | None] = []
 
     def _prepare_send_batch(batch_idx: int) -> list[tinker.Datum]:
@@ -530,6 +540,7 @@ async def train_step(
         if active_substeps[i]:
             fwd_bwd_results.append(fwd_bwd_result)
             fwd_bwd_action_tokens.append(action_tokens_per_batch[i])
+            fwd_bwd_total_tokens.append(total_tokens_per_batch[i])
         training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
         batch_entropies = _training_entropies_from_fwd_bwd(fwd_bwd_result)
         if batch_entropies is None:
@@ -556,6 +567,7 @@ async def train_step(
             aggregate_fwd_bwd_metrics(
                 fwd_bwd_results,
                 action_tokens_per_call=fwd_bwd_action_tokens,
+                total_tokens_per_call=fwd_bwd_total_tokens,
                 loss_scale_per_call=loss_scales,
             )
         )
@@ -1901,16 +1913,17 @@ async def compute_full_batch_metrics_and_get_sampling_client(
     """
     metrics = {}
 
-    # Compute KL and policy-dynamics diagnostics
-    async with trace.scope_span("compute_kl_sample_train"):
-        kl_sample_train_metrics = compute_kl_sample_train(
-            data_D,
-            training_logprobs_D,
-            training_entropies_D=training_entropies_D,
-            loss_fn=loss_fn,
-            loss_fn_config=loss_fn_config,
-        )
-        metrics.update(kl_sample_train_metrics)
+    # Compute KL and policy-dynamics diagnostics (skipped if train_step skipped zero-adv batch)
+    if training_logprobs_D:
+        async with trace.scope_span("compute_kl_sample_train"):
+            kl_sample_train_metrics = compute_kl_sample_train(
+                data_D,
+                training_logprobs_D,
+                training_entropies_D=training_entropies_D,
+                loss_fn=loss_fn,
+                loss_fn_config=loss_fn_config,
+            )
+            metrics.update(kl_sample_train_metrics)
 
     if not need_sampling_client and not do_compute_post_kl:
         if i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch):
@@ -2004,6 +2017,7 @@ async def do_train_step_streaming_and_get_sampling_client(
     all_have_entropies = True
     all_fwd_bwd_results: list[tinker.ForwardBackwardOutput] = []
     all_fwd_bwd_action_tokens: list[int] = []
+    all_fwd_bwd_total_tokens: list[int] = []
     all_optim_metrics: list[dict[str, float] | None] = []
     kl_base_weighted_entries: list[tuple[dict[str, float], int]] = []
     all_wrapped_trajectory_groups: list[WrappedTrajectoryGroup] = []
@@ -2014,6 +2028,7 @@ async def do_train_step_streaming_and_get_sampling_client(
         wrapped_trajectory_groups = []
         forward_backward_futures: list[tinker.APIFuture[tinker.ForwardBackwardOutput]] = []
         substep_mb_action_tokens: list[int] = []
+        substep_mb_total_tokens: list[int] = []
         i_minibatch = 0
         while i_minibatch < config.stream_minibatch_config.num_minibatches:
             wrapped_trajectory_group = await trajectory_groups_queue.get()
@@ -2051,6 +2066,7 @@ async def do_train_step_streaming_and_get_sampling_client(
                 advantage_config=config.effective_advantage_config(),
             )
             mb_action_tokens = _count_action_tokens(data_D)
+            mb_total_tokens = _count_total_tokens(data_D)
             kl_base_mb = {
                 k: float(v)
                 for k, v in prepare_minibatch_metrics.items()
@@ -2088,6 +2104,7 @@ async def do_train_step_streaming_and_get_sampling_client(
                     )
                 )
             substep_mb_action_tokens.append(mb_action_tokens)
+            substep_mb_total_tokens.append(mb_total_tokens)
             all_data_D.extend(data_D)
             all_wrapped_trajectory_groups.extend(wrapped_trajectory_groups)
             i_minibatch += 1
@@ -2116,13 +2133,14 @@ async def do_train_step_streaming_and_get_sampling_client(
             optim_future = await training_client.optim_step_async(adam_params)
 
         # Now consume all forward-backward results
-        for i_mb, (fwd_bwd_future, mb_ac_toks) in enumerate(
-            safezip(forward_backward_futures, substep_mb_action_tokens)
+        for i_mb, (fwd_bwd_future, mb_ac_toks, mb_tot_toks) in enumerate(
+            safezip(forward_backward_futures, substep_mb_action_tokens, substep_mb_total_tokens)
         ):
             async with trace.scope_span(f"train/fwd_bwd_substep_{i_substep}_mb_{i_mb}_consume"):
                 fwd_bwd_result = await fwd_bwd_future.result_async()
                 all_fwd_bwd_results.append(fwd_bwd_result)
                 all_fwd_bwd_action_tokens.append(mb_ac_toks)
+                all_fwd_bwd_total_tokens.append(mb_tot_toks)
                 all_training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
                 mb_entropies = _training_entropies_from_fwd_bwd(fwd_bwd_result)
                 if mb_entropies is None:
@@ -2173,6 +2191,7 @@ async def do_train_step_streaming_and_get_sampling_client(
         aggregate_fwd_bwd_metrics(
             all_fwd_bwd_results,
             action_tokens_per_call=all_fwd_bwd_action_tokens,
+            total_tokens_per_call=all_fwd_bwd_total_tokens,
             loss_scale_per_call=stream_loss_scales,
         )
     )
@@ -2444,14 +2463,16 @@ async def do_sync_training(
             "progress/done_frac": (i_batch + 1) / num_batches,
         }
 
+        sampling_action_tokens: int | None = None
         with trace.trace_iteration(step=i_batch) as window:
             # Run evaluations
             if config.eval_every > 0 and i_batch % config.eval_every == 0 and evaluators:
                 assert sampling_client is not None
-                eval_metrics = await run_evaluations_parallel(
-                    evaluators, sampling_client, config, i_batch, store=ml_logger.store
-                )
-                metrics.update(eval_metrics)
+                async with trace.scope_span("run_evals"):
+                    eval_metrics = await run_evaluations_parallel(
+                        evaluators, sampling_client, config, i_batch, store=ml_logger.store
+                    )
+                    metrics.update(eval_metrics)
 
             # Initialize logtree trace for this iteration if logging is enabled
             iter_dir = iteration_dir(config.log_path, i_batch)
@@ -2586,16 +2607,32 @@ async def do_sync_training(
 
             extra_loop_state = refill_pool.state_dict() if refill_pool is not None else None
             step_loop_state = {"batch": i_batch + 1, **(extra_loop_state or {})}
+            sampling_action_tokens: int | None = None
 
             if batch_skipped:
                 await _checkpoint_step_boundary(i_batch + 1, step_loop_state)
             else:
-                # Always log true unfiltered rollout metrics BEFORE constant-reward filtering
+                # Always log true unfiltered rollout metrics & reproducibility metrics
+                # BEFORE constant-reward filtering so filtering never hides seed collapse,
+                # diverges from the trajectory tape's batch_prompt_hash, or undercounts
+                # generated tokens in perf/sample_tokens_per_sec.
                 metrics.update(
                     compute_raw_rollout_metrics(
                         trajectory_groups_P,
                         drop_failed_trajectories=config.drop_failed_trajectories,
                     )
+                )
+                pre_filter_repro_metrics: dict[str, Any] = {
+                    "repro/batch_prompt_hash": compute_batch_prompt_hash(trajectory_groups_P),
+                    "repro/group_unique_response_frac": compute_group_unique_response_frac(
+                        trajectory_groups_P
+                    ),
+                }
+                sampling_action_tokens = sum(
+                    len(transition.ac.tokens)
+                    for tg in trajectory_groups_P
+                    for traj in tg.trajectories_G
+                    for transition in traj.transitions
                 )
                 _maybe_export_rollout_summary_jsonl(
                     config=config,
@@ -2631,6 +2668,7 @@ async def do_sync_training(
                         f"Batch {i_batch}: 0 non-constant-reward groups survived filtering; "
                         "skipping train_step and optim_step (weights & Adam state preserved)"
                     )
+                    metrics.update(pre_filter_repro_metrics)
                     metrics["optim/skipped_zero_adv"] = 1.0
                     await _checkpoint_step_boundary(i_batch + 1, step_loop_state)
                 else:
@@ -2651,6 +2689,7 @@ async def do_sync_training(
                     )
 
                     metrics.update(train_step_metrics)
+                    metrics.update(pre_filter_repro_metrics)
                     if dataset is not None and not train_step_metrics.get("optim/skipped_zero_adv"):
                         dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
 
@@ -2662,7 +2701,9 @@ async def do_sync_training(
 
         last_completed_batch = i_batch + 1
         metrics.update(window.get_timing_metrics())
-        metrics.update(compute_perf_metrics(metrics))
+        metrics.update(
+            compute_perf_metrics(metrics, sampling_action_tokens=sampling_action_tokens)
+        )
         if error_counter is not None:
             metrics.update(error_counter.get_metrics())
         window.save_timing(i_batch, store=ml_logger.store)
