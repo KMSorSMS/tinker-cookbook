@@ -30,6 +30,15 @@ from tinker import TensorData
 
 from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.recipes.verifiers_rl.trace_annotations import _group_advantages
+from tinker_cookbook.rl.advantages import (
+    AdvantageConfig,
+    build_training_datums,
+    compute_causal_returns_to_go,
+    compute_group_turn_advantages,
+    compute_scalar_advantages_for_display,
+    normalize_datums_with_config,
+    resolve_advantage_config,
+)
 from tinker_cookbook.rl.data_processing import (
     assemble_training_data,
     compute_advantages,
@@ -41,11 +50,19 @@ from tinker_cookbook.rl.data_processing import (
     remove_constant_reward_groups_with_builders,
     scale_datum_advantages,
     trajectory_to_data,
+    trajectory_to_datums_with_turn_advantages,
 )
+from tinker_cookbook.rl.dynamic_sampling import DynamicSamplingConfig, DynamicSamplingPool
+from tinker_cookbook.rl.metrics import aggregate_fwd_bwd_metrics
 from tinker_cookbook.rl.train import (
+    AsyncConfig,
     Config,
+    StreamMinibatchConfig,
+    WrappedTrajectoryGroup,
+    do_async_training,
     do_sync_training,
     do_train_step_and_get_sampling_client,
+    do_train_step_streaming_and_get_sampling_client,
     effective_learning_rate,
     train_step,
 )
@@ -57,6 +74,7 @@ from tinker_cookbook.rl.types import (
     TrajectoryGroup,
     Transition,
 )
+from tinker_cookbook.exceptions import ConfigurationError
 
 
 def _make_prefix_traj(
@@ -131,12 +149,13 @@ class TestDropFailedTrajectories:
         legacy_adv = compute_advantages([tg])[0]
         assert torch.allclose(legacy_adv, torch.tensor([0.75, -0.25, -0.25, -0.25]))
 
-        clean_adv = compute_advantages([tg], drop_failed_trajectories=True)[0]
-        assert torch.allclose(clean_adv, torch.tensor([0.5, -0.5, 0.0, 0.0]))
-
-        data_D, meta_D = assemble_training_data(
-            [tg], [clean_adv], drop_failed_trajectories=True
+        clean_cfg = AdvantageConfig(
+            baseline="group_mean", std_norm="none", drop_failed_trajectories=True
         )
+        clean_adv = compute_scalar_advantages_for_display(tg, clean_cfg)
+        assert clean_adv == pytest.approx([0.5, -0.5, 0.0, 0.0])
+
+        data_D, meta_D = build_training_datums([tg], clean_cfg)
         assert len(data_D) == 2
         assert [m["traj_idx"] for m in meta_D] == [0, 1]
 
@@ -186,16 +205,38 @@ class TestDropFailedTrajectories:
         assert [b.tag for b in kept_b] == ["b"]
         assert kept_g == [group_b]
 
-        # Single valid trajectory group gets all-zero advantages
-        adv_c = compute_advantages([group_c], drop_failed_trajectories=True)[0]
-        assert torch.allclose(adv_c, torch.tensor([0.0, 0.0]))
+        # Single valid trajectory group under group baseline gets all-zero display advs
+        # AND is completely omitted from assembled datums (never leaks 0.0 placeholder!).
+        clean_cfg = AdvantageConfig(
+            baseline="group_mean", std_norm="none", drop_failed_trajectories=True
+        )
+        adv_c = compute_scalar_advantages_for_display(group_c, clean_cfg)
+        assert adv_c == pytest.approx([0.0, 0.0])
+        data_c, _ = build_training_datums([group_c], clean_cfg)
+        assert data_c == []
+
+        # Under batch_token_mean baseline, a single valid winning trajectory keeps its
+        # raw return (1.0) rather than being zeroed or flipped negative!
+        seta_cfg = AdvantageConfig(
+            baseline="batch_token_mean", std_norm="batch", drop_failed_trajectories=True
+        )
+        adv_c_seta = compute_scalar_advantages_for_display(group_c, seta_cfg)
+        assert adv_c_seta == pytest.approx([1.0, 0.0])
+        # When combined with a mixed group in a batch, the single valid winning trajectory
+        # gets strictly POSITIVE standardized advantage (never inverted negative!).
+        data_mix, meta_mix = build_training_datums([group_b, group_c], seta_cfg)
+        assert len(data_mix) == 3  # 2 from group_b + 1 valid from group_c
+        g_c_datum = [d for d, m in zip(data_mix, meta_mix) if m["group_idx"] == 1][0]
+        g_c_mask = g_c_datum.loss_fn_inputs["mask"].to_torch() > 0
+        assert torch.all(g_c_datum.loss_fn_inputs["advantages"].to_torch()[g_c_mask] > 0.0)
 
 
 class TestTurnDiscount:
     def test_geometric_backward_discount(self) -> None:
         # 3 turns: action tokens at turn 0 (2 toks), turn 1 (1 tok), turn 2 (3 toks)
         traj = _make_prefix_traj([[10, 11], [20], [30, 31, 32]])
-        datums = trajectory_to_data(traj, traj_advantage=2.0, turn_discount=0.9)
+        returns = compute_causal_returns_to_go(traj, final_reward=2.0, turn_discount=0.9)
+        datums = trajectory_to_datums_with_turn_advantages(traj, returns)
         assert len(datums) == 1
         d = datums[0]
         mask = d.loss_fn_inputs["mask"].to_torch() > 0
@@ -216,18 +257,60 @@ class TestTurnDiscount:
     def test_default_turn_discount_is_one(self) -> None:
         traj = _make_prefix_traj([[10, 11], [20]])
         d_default = trajectory_to_data(traj, traj_advantage=1.5)[0]
-        d_one = trajectory_to_data(traj, traj_advantage=1.5, turn_discount=1.0)[0]
+        returns = compute_causal_returns_to_go(traj, final_reward=1.5, turn_discount=1.0)
+        d_one = trajectory_to_datums_with_turn_advantages(traj, returns)[0]
         assert torch.equal(
             d_default.loss_fn_inputs["advantages"].to_torch(),
             d_one.loss_fn_inputs["advantages"].to_torch(),
         )
 
+    def test_causal_return_to_go_on_dense_per_turn_rewards(self) -> None:
+        # Dense rewards: r_0 = +1.0, r_1 = 0.0, r_2 = +2.0, terminal final_reward = +10.0, gamma = 0.5
+        # Causal returns-to-go:
+        #   G_2 = 2.0 + 10.0 = 12.0
+        #   G_1 = 0.0 + 0.5 * 12.0 = 6.0
+        #   G_0 = 1.0 + 0.5 * 6.0  = 4.0
+        # Crucially: turn 1 and turn 2 must receive ZERO credit for turn 0's +1.0 reward!
+        traj = _make_prefix_traj([[10], [20], [30]])
+        traj.transitions[0].reward = 1.0
+        traj.transitions[1].reward = 0.0
+        traj.transitions[2].reward = 2.0
+        returns = compute_causal_returns_to_go(traj, final_reward=10.0, turn_discount=0.5)
+        assert returns == pytest.approx([4.0, 6.0, 12.0], rel=1e-6)
+
+        # Verify pure causality when only turn 0 has a reward and final_reward == 0:
+        traj_early = _make_prefix_traj([[10], [20], [30]])
+        traj_early.transitions[0].reward = 5.0
+        returns_early = compute_causal_returns_to_go(traj_early, final_reward=0.0, turn_discount=0.9)
+        assert returns_early == pytest.approx([5.0, 0.0, 0.0], abs=1e-9)
+
+        # Verify causal_returns=True works even with turn_discount=1.0 while default
+        # (turn_discount=1.0, causal_returns=False) preserves legacy episode-level GRPO.
+        tg_dense = TrajectoryGroup(
+            trajectories_G=[traj_early, _make_prefix_traj([[40], [50], [60]])],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        causal_datums, _ = build_training_datums(
+            [tg_dense], AdvantageConfig(baseline="none", std_norm="none", causal_returns=True)
+        )
+        m0 = causal_datums[0].loss_fn_inputs["mask"].to_torch() > 0
+        assert causal_datums[0].loss_fn_inputs["advantages"].to_torch()[m0].tolist() == pytest.approx(
+            [5.0, 0.0, 0.0], abs=1e-6
+        )
+        legacy_datums, _ = build_training_datums(
+            [tg_dense], AdvantageConfig(baseline="group_mean", std_norm="none")
+        )
+        m0_leg = legacy_datums[0].loss_fn_inputs["mask"].to_torch() > 0
+        assert legacy_datums[0].loss_fn_inputs["advantages"].to_torch()[m0_leg].tolist() == pytest.approx(
+            [2.5, 2.5, 2.5], abs=1e-6
+        )
+
 
 class TestBatchAdvantageNormalization:
     def test_eliminates_length_asymmetry_bias(self) -> None:
-        # Correct trajectory is short (2 tokens, adv=+0.5),
-        # Wrong trajectory is 4x longer (8 tokens, adv=-0.5).
-        # Raw token-weighted mean is (2*0.5 + 8*-0.5)/10 = -0.3 (strong negative bias!).
+        # Correct trajectory is short (2 tokens, R=1.0),
+        # Wrong trajectory is 4x longer (8 tokens, R=0.0).
         # Batch normalization restores exact token-weighted mean=0.0, std=1.0.
         tg = TrajectoryGroup(
             trajectories_G=[
@@ -237,9 +320,8 @@ class TestBatchAdvantageNormalization:
             final_rewards_G=[1.0, 0.0],
             metrics_G=[{}, {}],
         )
-        adv_P = compute_advantages([tg], adv_norm="batch")
-        data_D, _ = assemble_training_data([tg], adv_P)
-        norm_D = normalize_datum_advantages(data_D, mode="batch")
+        cfg = resolve_advantage_config(adv_norm="batch")
+        norm_D, _ = build_training_datums([tg], cfg)
 
         all_active = torch.cat(
             [
@@ -256,16 +338,29 @@ class TestBatchAdvantageNormalization:
             m = d.loss_fn_inputs["mask"].to_torch() > 0
             assert torch.all(d.loss_fn_inputs["advantages"].to_torch()[~m] == 0.0)
 
-    def test_uniform_batch_preserves_zero_gradient(self) -> None:
-        tg = TrajectoryGroup(
-            trajectories_G=[_make_prefix_traj([[10, 11]]), _make_prefix_traj([[20, 21]])],
-            final_rewards_G=[1.0, 1.0],
-            metrics_G=[{}, {}],
-        )
-        adv_P = compute_advantages([tg], adv_norm="batch")
-        data_D, _ = assemble_training_data([tg], adv_P)
-        norm_D = normalize_datum_advantages(data_D, mode="batch")
-        for d in norm_D:
+    def test_uniform_batch_and_non_dyadic_float64_preserve_zero_gradient(self) -> None:
+        # Non-dyadic constant reward 0.3 repeated 10x would suffer float64 rounding
+        # noise (~5.55e-17) divided by eps=1e-8 -> ~5.55e-9 without _DEGENERATE_STD_EPS guard!
+        for const_reward in (1.0, 0.3):
+            tg = TrajectoryGroup(
+                trajectories_G=[_make_prefix_traj([[10 + i, 11 + i]]) for i in range(10)],
+                final_rewards_G=[const_reward] * 10,
+                metrics_G=[{} for _ in range(10)],
+            )
+            for cfg in (
+                AdvantageConfig(baseline="batch_token_mean", std_norm="batch"),
+                AdvantageConfig(baseline="group_mean", std_norm="group"),
+                AdvantageConfig(baseline="group_mean", std_norm="batch"),
+            ):
+                norm_D, _ = build_training_datums([tg], cfg)
+                for d in norm_D:
+                    assert torch.all(d.loss_fn_inputs["advantages"].to_torch() == 0.0)
+                assert not has_nonzero_advantage(norm_D)
+
+        # Also test legacy normalize_datum_advantages helper directly on non-dyadic 0.3
+        raw_datums = [trajectory_to_data(_make_prefix_traj([[10 + i]]), 0.3)[0] for i in range(10)]
+        norm_legacy = normalize_datum_advantages(raw_datums, mode="batch")
+        for d in norm_legacy:
             assert torch.all(d.loss_fn_inputs["advantages"].to_torch() == 0.0)
 
     def test_seta_turn_discount_never_flips_failed_trajectories_positive(self) -> None:
@@ -273,6 +368,14 @@ class TestBatchAdvantageNormalization:
         # trajectories (25 turns, R=0) with turn_discount=0.9 and adv_norm="batch".
         # Official SETA skips per-group centering and discounts raw non-negative rewards
         # BEFORE batch standardization so 100% of failed trajectory tokens stay strictly < 0.
+        cfg = resolve_advantage_config(
+            adv_norm="batch",
+            turn_discount=0.9,
+            drop_failed_trajectories=True,
+        )
+        assert cfg.baseline == "batch_token_mean"
+        assert cfg.std_norm == "batch"
+
         for n_pass, n_fail in [(8, 8), (2, 14)]:
             trajs = [
                 _make_prefix_traj([[10 + t, 11 + t] for t in range(5)])
@@ -287,11 +390,7 @@ class TestBatchAdvantageNormalization:
                 final_rewards_G=rewards,
                 metrics_G=[{} for _ in rewards],
             )
-            adv_P = compute_advantages([tg], drop_failed_trajectories=True, adv_norm="batch")
-            data_D, meta_D = assemble_training_data(
-                [tg], adv_P, drop_failed_trajectories=True, turn_discount=0.9
-            )
-            norm_D = normalize_datum_advantages(data_D, mode="batch")
+            norm_D, meta_D = build_training_datums([tg], cfg)
 
             all_active = []
             for d, m in zip(norm_D, meta_D):
@@ -313,7 +412,8 @@ class TestBatchAdvantageNormalization:
             assert flat.mean().item() == pytest.approx(0.0, abs=1e-5)
             assert flat.std(unbiased=False).item() == pytest.approx(1.0, abs=1e-4)
 
-    def test_adv_norm_group_and_turn_discount_validation(self) -> None:
+    def test_orthogonal_rl_algorithms_grpo_dapo_rloo(self) -> None:
+        # 1) GRPO: group_mean + group std
         tg = TrajectoryGroup(
             trajectories_G=[
                 _make_prefix_traj([[10]]),
@@ -323,15 +423,55 @@ class TestBatchAdvantageNormalization:
             final_rewards_G=[1.0, 0.0, 0.0],
             metrics_G=[{}, {}, {"rollout_failed": 1.0}],
         )
-        adv_g = compute_advantages([tg], drop_failed_trajectories=True, adv_norm="group")[0]
-        assert adv_g[0].item() == pytest.approx(1.0, abs=1e-5)
-        assert adv_g[1].item() == pytest.approx(-1.0, abs=1e-5)
-        assert adv_g[2].item() == 0.0
+        grpo_cfg = resolve_advantage_config(adv_norm="group", drop_failed_trajectories=True)
+        adv_g = compute_scalar_advantages_for_display(tg, grpo_cfg)
+        assert adv_g[0] == pytest.approx(1.0, abs=1e-5)
+        assert adv_g[1] == pytest.approx(-1.0, abs=1e-5)
+        assert adv_g[2] == 0.0
 
-        traj = _make_prefix_traj([[10]])
+        # 2) DAPO / REINFORCE++-baseline: group_mean + batch std (scale-only! preserves signs!)
+        # Even with huge length asymmetry (short winner 2 toks, long loser 8 toks) AND
+        # negative rewards {-1, +1}, group_mean + batch std NEVER shifts the zero crossing!
+        tg_dapo = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[10, 11]]),
+                _make_prefix_traj([[20, 21, 22, 23, 24, 25, 26, 27]]),
+            ],
+            final_rewards_G=[1.0, -1.0],
+            metrics_G=[{}, {}],
+        )
+        dapo_cfg = AdvantageConfig(baseline="group_mean", std_norm="batch")
+        dapo_D, _ = build_training_datums([tg_dapo], dapo_cfg)
+        win_adv = dapo_D[0].loss_fn_inputs["advantages"].to_torch()[
+            dapo_D[0].loss_fn_inputs["mask"].to_torch() > 0
+        ]
+        lose_adv = dapo_D[1].loss_fn_inputs["advantages"].to_torch()[
+            dapo_D[1].loss_fn_inputs["mask"].to_torch() > 0
+        ]
+        # Exact opposite magnitudes (+c and -c), NEVER re-centered!
+        assert torch.all(win_adv > 0.0)
+        assert torch.all(lose_adv < 0.0)
+        assert win_adv[0].item() == pytest.approx(-lose_adv[0].item(), rel=1e-5)
+
+        # 3) RLOO: leave-one-out baseline!
+        # Rewards [1.0, 0.0, 0.0]:
+        #   i=0: 1.0 - mean([0, 0]) = +1.0
+        #   i=1: 0.0 - mean([1, 0]) = -0.5
+        #   i=2: 0.0 - mean([1, 0]) = -0.5
+        tg_rloo = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[10]]), _make_prefix_traj([[11]]), _make_prefix_traj([[12]])],
+            final_rewards_G=[1.0, 0.0, 0.0],
+            metrics_G=[{}, {}, {}],
+        )
+        rloo_cfg = AdvantageConfig(baseline="group_loo", std_norm="none")
+        assert compute_scalar_advantages_for_display(tg_rloo, rloo_cfg) == pytest.approx(
+            [1.0, -0.5, -0.5], abs=1e-6
+        )
+
+        # Validation rejects invalid turn_discount
         for bad in (0.0, -0.5, 1.1, float("nan"), float("inf")):
             with pytest.raises(ValueError):
-                trajectory_to_data(traj, 1.0, turn_discount=bad)
+                AdvantageConfig(turn_discount=bad).validate()
 
 
 class TestTokenMeanLossNormalization:
@@ -560,6 +700,10 @@ class TestDynamicSamplingRefill:
                 self.delay = delay
                 self.step = step
 
+            def with_step(self, step: int) -> "_StepBuilder":
+                self.step = step
+                return self
+
             async def make_envs(self):  # type: ignore[override]
                 return []
 
@@ -686,7 +830,7 @@ class TestDynamicSamplingRefill:
             normalize_loss_by_active_tokens=True,
         )
 
-        asyncio.run(
+        final_state = asyncio.run(
             do_sync_training(
                 start_batch=0,
                 end_batch=2,
@@ -701,6 +845,9 @@ class TestDynamicSamplingRefill:
                 checkpoint_mgr=ckpt_mgr,  # type: ignore[arg-type]
             )
         )
+        assert final_state["batch"] == 2
+        assert final_state["ds_batch_cursor"] >= 4
+        assert "ds_buffered_refs" in final_state
 
         # Step 0 trained on EXACTLY [t2_mixA, t3_mixB] without waiting 5s for t1_straggler!
         assert train_calls == [(0, ["t2_mixA", "t3_mixB"])]
@@ -900,4 +1047,293 @@ class TestVerifiersNonTrainableBranches:
         assert reward == 0.0
         assert len(traj.transitions) == 1
         assert traj.transitions[0].ac.tokens == []
+
+
+class TestTier1GeneralRLGuards:
+    def test_dro_rejects_normalize_loss_by_active_tokens(self, tmp_path: Any) -> None:
+        @chz.chz
+        class _DummyDSBuilder(RLDatasetBuilder):
+            async def __call__(self):
+                raise NotImplementedError
+
+        bad_cfg = Config(
+            learning_rate=1e-5,
+            dataset_builder=_DummyDSBuilder(),
+            model_name="Qwen/Qwen3-8B",
+            recipe_name="test_dro_guard",
+            max_tokens=1024,
+            log_path=str(tmp_path),
+            loss_fn="dro",
+            normalize_loss_by_active_tokens=True,
+        )
+        with pytest.raises(ConfigurationError, match="dro"):
+            bad_cfg.validate()
+
+        for ok_loss in ("ppo", "importance_sampling", "cispo"):
+            ok_cfg = Config(
+                learning_rate=1e-5,
+                dataset_builder=_DummyDSBuilder(),
+                model_name="Qwen/Qwen3-8B",
+                recipe_name="test_ok_loss",
+                max_tokens=1024,
+                log_path=str(tmp_path),
+                loss_fn=ok_loss,  # type: ignore[arg-type]
+                normalize_loss_by_active_tokens=True,
+            )
+            ok_cfg.validate()
+
+    def test_stream_minibatch_loss_scale_aggregation(self) -> None:
+        # 2 minibatches of 10 and 30 active tokens, num_minibatches=2:
+        #   scale_0 = 1 / (10 * 2) = 1/20, scale_1 = 1 / (30 * 2) = 1/60
+        # Suppose true unscaled per-token loss is -2.0 on every token:
+        #   true raw sum on mb0 = -20 -> reported scaled loss:sum = -20 * (1/20) = -1.0
+        #   true raw sum on mb1 = -60 -> reported scaled loss:sum = -60 * (1/60) = -1.0
+        # Reconstructed raw total sum = -20 + -60 = -80, per_action_token = -80 / 40 = -2.0!
+        res0 = types.SimpleNamespace(metrics={"loss:sum": -1.0})
+        res1 = types.SimpleNamespace(metrics={"loss:sum": -1.0})
+        agg = aggregate_fwd_bwd_metrics(
+            [res0, res1],  # type: ignore[list-item]
+            action_tokens_per_call=[10, 30],
+            loss_scale_per_call=[1.0 / 20.0, 1.0 / 60.0],
+        )
+        assert agg["loss/sum"] == pytest.approx(-80.0)
+        assert agg["loss/per_action_token"] == pytest.approx(-2.0)
+
+    def test_dynamic_sampling_pool_lossless_checkpoint_resume_no_id_aliasing(self) -> None:
+        # Dataset creates FRESH EnvGroupBuilder instances on every get_batch() call
+        # (simulating real datasets whose Python object id() changes across batches/restarts).
+        task_specs = [
+            ("t0_mix", [1.0, 0.0], 0.01),
+            ("t1_slow", [1.0, 0.0], 5.0),
+            ("t2_mix", [1.0, 0.0], 0.01),
+            ("t3_mix", [1.0, 0.0], 0.01),
+            ("t4_mix", [1.0, 0.0], 0.01),
+            ("t5_mix", [1.0, 0.0], 0.01),
+        ]
+
+        class _FreshBuilder(EnvGroupBuilder):
+            def __init__(self, tag: str, rewards: list[float], delay: float, step: int = -1):
+                self.tag = tag
+                self.rewards = rewards
+                self.delay = delay
+                self.step = step
+
+            def with_step(self, step: int) -> "_FreshBuilder":
+                return _FreshBuilder(self.tag, self.rewards, self.delay, step=step)
+
+            async def make_envs(self):  # type: ignore[override]
+                return []
+
+            def logging_tags(self) -> list[str]:
+                return [self.tag]
+
+        class _FreshDataset(RLDataset):
+            def __len__(self) -> int:
+                return len(task_specs) // 2
+
+            def get_batch(self, index: int):
+                return [
+                    _FreshBuilder(tag, rw, d)
+                    for tag, rw, d in task_specs[index * 2 : (index + 1) * 2]
+                ]
+
+        ds = _FreshDataset()
+        pool_cfg = DynamicSamplingConfig(
+            enabled=True,
+            max_groups_multiplier=4,
+            max_inflight_groups=2,
+            max_straggler_rewinds=1,
+            drop_failed_trajectories=True,
+        )
+        pool1 = DynamicSamplingPool(ds, pool_cfg)
+
+        async def _rollout_step0(builder: EnvGroupBuilder, seq_idx: int):
+            del seq_idx
+            assert isinstance(builder, _FreshBuilder)
+            assert builder.step == 0
+            if builder.delay > 0.5:
+                await asyncio.sleep(builder.delay)
+            await asyncio.sleep(builder.delay)
+            return (
+                TrajectoryGroup(
+                    trajectories_G=[_make_prefix_traj([[10, 11]]) for _ in builder.rewards],
+                    final_rewards_G=list(builder.rewards),
+                    metrics_G=[{} for _ in builder.rewards],
+                ),
+                0.01,
+            )
+
+        # Target = 2 mixed groups, pool_size = 2:
+        # Launches t0_mix + t1_slow -> t0_mix completes -> pulls t2_mix -> t2_mix completes ->
+        # target=2 reached! t1_slow is cancelled (cancel_count=1) and queued BEHIND 2 fresh tasks (t3_mix, t4_mix).
+        res0 = asyncio.run(pool1.sample_step(0, _rollout_step0))
+        assert [b.logging_tags()[0] for b, _ in res0.successful] == ["t0_mix", "t2_mix"]
+        assert res0.metrics["env/all/raw_cancelled_groups"] == 1.0
+
+        saved = pool1.state_dict()
+        # Buffer must preserve [t3_mix (0), t4_mix (0), t1_slow (cancel_count=1), t5_mix (0)]!
+        assert saved["ds_batch_cursor"] == 3
+        assert saved["ds_buffered_refs"] == [
+            [1, 1, 0],  # t3_mix (batch 1, offset 1)
+            [2, 0, 0],  # t4_mix (batch 2, offset 0)
+            [0, 1, 1],  # t1_slow (batch 0, offset 1, cancel_count=1!)
+            [2, 1, 0],  # t5_mix (batch 2, offset 1)
+        ]
+
+        # Restore into a brand-new pool instance (simulating full process restart!)
+        pool2 = DynamicSamplingPool.from_checkpoint_state(
+            ds, pool_cfg, start_batch=1, resume_state=saved
+        )
+        seen_tags_step1: list[tuple[str, int]] = []
+
+        async def _rollout_step1(builder: EnvGroupBuilder, seq_idx: int):
+            del seq_idx
+            assert isinstance(builder, _FreshBuilder)
+            seen_tags_step1.append((builder.tag, builder.step))
+            await asyncio.sleep(0.01)
+            return (
+                TrajectoryGroup(
+                    trajectories_G=[_make_prefix_traj([[10, 11]]) for _ in builder.rewards],
+                    final_rewards_G=list(builder.rewards),
+                    metrics_G=[{} for _ in builder.rewards],
+                ),
+                0.01,
+            )
+
+        # Step 1 pulls t3_mix & t4_mix first (exact anti-poison-pill order preserved!)
+        res1 = asyncio.run(pool2.sample_step(1, _rollout_step1))
+        assert seen_tags_step1 == [("t3_mix", 1), ("t4_mix", 1)]
+        assert len(res1.successful) == 2
+
+        # Step 2 pulls t1_slow (with preserved cancel_count=1!) and t5_mix; if t1_slow stalls
+        # again, cancel_count becomes 2 > max_straggler_rewinds(1) -> DROPPED cleanly!
+        async def _rollout_step2(builder: EnvGroupBuilder, seq_idx: int):
+            del seq_idx
+            assert isinstance(builder, _FreshBuilder)
+            if builder.tag == "t1_slow":
+                await asyncio.sleep(5.0)
+            await asyncio.sleep(0.01)
+            return (
+                TrajectoryGroup(
+                    trajectories_G=[_make_prefix_traj([[10, 11]]) for _ in builder.rewards],
+                    final_rewards_G=list(builder.rewards),
+                    metrics_G=[{} for _ in builder.rewards],
+                ),
+                0.01,
+            )
+
+        # Adjust dataset len=4 with one more fast task so target=2 finishes while t1_slow stalls
+        task_specs.extend([("t6_mix", [1.0, 0.0], 0.01), ("t7_mix", [1.0, 0.0], 0.01)])
+        res2 = asyncio.run(pool2.sample_step(2, _rollout_step2))
+        assert res2.metrics["env/all/raw_dropped_stragglers"] == 1.0
+
+    def test_async_training_zero_adv_skip_advances_step_without_livelock(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        from tinker_cookbook.rl import train as train_mod
+
+        class _SimpleDataset(RLDataset):
+            def __len__(self) -> int:
+                return 6
+
+            def get_batch(self, index: int):
+                return [_DummyBuilder(f"b{index}")]
+
+        @chz.chz
+        class _SimpleDSBuilder(RLDatasetBuilder):
+            async def __call__(self):
+                return _SimpleDataset(), None
+
+        async def _fake_save_ckpt(*args, **kwargs):
+            return {"sampler_path": "sampler_0"}
+
+        class _FakeTrainingClient:
+            def create_sampling_client(self, path: str):
+                return f"client:{path}"
+
+        async def _fake_rollout(sampling_client, builder, **kwargs):
+            del sampling_client, builder, kwargs
+            await asyncio.sleep(0.01)
+            return TrajectoryGroup(
+                trajectories_G=[_make_prefix_traj([[10, 11]]), _make_prefix_traj([[20, 21]])],
+                final_rewards_G=[1.0, 0.0],
+                metrics_G=[{}, {}],
+            )
+
+        train_steps_seen: list[int] = []
+
+        async def _fake_train_step(
+            config,
+            i_batch,
+            training_client,
+            checkpoint_mgr,
+            kl_ref,
+            tokenizer,
+            builders,
+            groups,
+            *,
+            current_sampling_client=None,
+            **kwargs,
+        ):
+            del config, training_client, checkpoint_mgr, kl_ref, tokenizer, builders, groups, kwargs
+            train_steps_seen.append(i_batch)
+            # Step 0 skips due to zero advantages; subsequent steps train normally.
+            if i_batch == 0:
+                return current_sampling_client, {"optim/skipped_zero_adv": 1.0}
+            return f"client:sampler_{i_batch + 1}", {"optim/grad_norm": 0.1}
+
+        monkeypatch.setattr(train_mod.checkpoint_utils, "save_checkpoint_async", _fake_save_ckpt)
+        monkeypatch.setattr(train_mod, "do_group_rollout_and_filter_constant_reward", _fake_rollout)
+        monkeypatch.setattr(train_mod, "do_train_step_and_get_sampling_client", _fake_train_step)
+
+        class _FakeLogger:
+            store = None
+
+            def log_metrics(self, m: dict[str, Any], step: int) -> None:
+                del m, step
+
+        class _FakeCkptMgr:
+            def should_save_periodic(self, step: int) -> bool:
+                return False
+
+            async def maybe_save_rolling_async(self, **kwargs: Any) -> None:
+                return None
+
+        # max_steps_off_policy=0: if Step 0 skip failed to advance sampling_client_step
+        # from 0 -> 1, Step 1 would treat ALL new rollouts (step 0) as stale (1 - 0 > 0)
+        # and livelock forever!
+        cfg = Config(
+            learning_rate=1e-5,
+            dataset_builder=_SimpleDSBuilder(),
+            model_name="Qwen/Qwen3-8B",
+            recipe_name="test_async_skip",
+            max_tokens=1024,
+            log_path=str(tmp_path),
+            eval_every=0,
+            save_every=0,
+            num_groups_to_log=0,
+            rollout_json_export=False,
+            async_config=AsyncConfig(max_steps_off_policy=0, groups_per_batch=1),
+        )
+
+        async def _run() -> None:
+            await asyncio.wait_for(
+                do_async_training(
+                    start_batch=0,
+                    end_batch=3,
+                    num_batches=3,
+                    config=cfg,
+                    training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                    kl_reference_client=None,
+                    evaluators=[],
+                    dataset=_SimpleDataset(),
+                    ml_logger=_FakeLogger(),  # type: ignore[arg-type]
+                    tokenizer=None,  # type: ignore[arg-type]
+                    checkpoint_mgr=_FakeCkptMgr(),  # type: ignore[arg-type]
+                ),
+                timeout=3.0,
+            )
+
+        asyncio.run(_run())
+        assert train_steps_seen[:2] == [0, 1]
 

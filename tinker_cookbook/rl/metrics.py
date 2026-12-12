@@ -509,16 +509,19 @@ def aggregate_fwd_bwd_metrics(
     action_tokens_per_call: Sequence[int] | None = None,
     total_action_tokens: int | None = None,
     *,
+    loss_scale_per_call: Sequence[float] | None = None,
     loss_is_token_normalized: bool = False,
 ) -> dict[str, float]:
     """Aggregate ``ForwardBackwardOutput.metrics`` and per-datum losses across calls.
 
     - Sums ``loss:sum`` (from ``result.metrics`` or per-datum ``loss_fn_outputs``)
-      into ``loss/sum`` and ``loss/per_action_token``. When
-      ``loss_is_token_normalized=True`` (client pre-scaled advantages by
-      ``1 / action_tokens_per_call[i]``), each call's ``loss:sum`` is already a
-      per-action-token mean, so we reconstruct the true token-weighted sum and
-      avoid double-dividing ``loss/per_action_token`` by ``N_act``.
+      into ``loss/sum`` and ``loss/per_action_token``.
+    - When client advantages were pre-scaled by ``scale_i`` (e.g. ``1 / N_act``
+      in sync token-mean mode or ``1 / (mb_toks * num_minibatches)`` in
+      streaming minibatch mode), pass ``loss_scale_per_call`` so ``loss/sum``
+      is reconstructed via ``sum(loss_i / scale_i)`` and ``loss/per_action_token``
+      is exact without double-division. (``loss_is_token_normalized=True`` is
+      supported as shorthand for ``scale_i = 1 / action_tokens_per_call[i]``.)
     - Forwards server-provided scalar metrics (e.g. ``z_loss:mean`` -> ``optim/z_loss``,
       ``logit_max_abs:max`` -> ``optim/logit_max_abs``), reducing ``:max`` / ``_max``
       by max, ``:min`` / ``_min`` by min, ``:sum`` by sum, and ``:mean`` / default
@@ -531,23 +534,30 @@ def aggregate_fwd_bwd_metrics(
     if action_tokens_per_call is not None and len(action_tokens_per_call) == len(fwd_bwd_results):
         weights = [float(max(0, w)) for w in action_tokens_per_call]
 
-    loss_entries: list[tuple[float, float]] = []
+    scales: list[float] | None = None
+    if loss_scale_per_call is not None and len(loss_scale_per_call) == len(fwd_bwd_results):
+        scales = [float(s) for s in loss_scale_per_call]
+    elif loss_is_token_normalized and weights is not None:
+        scales = [(1.0 / w) if w > 0.0 else 1.0 for w in weights]
+
+    loss_entries: list[tuple[float, float, float]] = []
     # Map target_key -> (agg_mode, [(val, weight), ...])
     grouped: dict[str, tuple[str, list[tuple[float, float]]]] = {}
 
     for idx, res in enumerate(fwd_bwd_results):
         res_metrics = res.metrics or {}
         weight = weights[idx] if weights is not None else 1.0
+        scale = scales[idx] if scales is not None else 1.0
 
         # Extract loss:sum from result.metrics, falling back to per-datum outputs
         if "loss:sum" in res_metrics and _is_finite_number(res_metrics["loss:sum"]):
-            loss_entries.append((float(res_metrics["loss:sum"]), weight))
+            loss_entries.append((float(res_metrics["loss:sum"]), weight, scale))
         elif res.loss_fn_outputs:
             per_datum_losses = [
                 v for out in res.loss_fn_outputs if (v := _extract_output_loss_sum(out)) is not None
             ]
             if per_datum_losses:
-                loss_entries.append((sum(per_datum_losses), weight))
+                loss_entries.append((sum(per_datum_losses), weight, scale))
 
         for raw_key, raw_val in res_metrics.items():
             if raw_key == "loss:sum" or not _is_finite_number(raw_val):
@@ -584,17 +594,17 @@ def aggregate_fwd_bwd_metrics(
         denom = total_action_tokens
         if denom is None and weights is not None:
             denom = int(sum(weights))
-        if loss_is_token_normalized:
-            if weights is not None and denom is not None and denom > 0:
-                total_loss = sum(val * w for val, w in loss_entries)
-                out["loss/sum"] = total_loss
+        if scales is not None:
+            total_loss = sum((val / sc) if sc > 0.0 else val for val, _, sc in loss_entries)
+            out["loss/sum"] = total_loss
+            if denom is not None and denom > 0:
                 out["loss/per_action_token"] = total_loss / denom
-            else:
-                mean_loss = sum(val for val, _ in loss_entries) / len(loss_entries)
-                out["loss/per_action_token"] = mean_loss
-                out["loss/sum"] = mean_loss * denom if (denom is not None and denom > 0) else mean_loss
+        elif loss_is_token_normalized:
+            mean_loss = sum(val for val, _, _ in loss_entries) / len(loss_entries)
+            out["loss/per_action_token"] = mean_loss
+            out["loss/sum"] = mean_loss * denom if (denom is not None and denom > 0) else mean_loss
         else:
-            total_loss = sum(val for val, _ in loss_entries)
+            total_loss = sum(val for val, _, _ in loss_entries)
             out["loss/sum"] = total_loss
             if denom is not None and denom > 0:
                 out["loss/per_action_token"] = total_loss / denom

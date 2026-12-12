@@ -358,6 +358,10 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
     async def make_envs(self):
         return []  # unused: train.py overrides the group rollout wholesale
 
+    def with_step(self, step: int) -> "VerifiersEnvGroupBuilder":
+        self.step = step
+        return self
+
     def logging_tags(self) -> list[str]:
         if not self.tag_by_task_name:
             return []

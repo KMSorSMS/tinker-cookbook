@@ -63,6 +63,7 @@ def compute_raw_rollout_metrics(
     trajectory_groups_P: Sequence[TrajectoryGroup],
     *,
     drop_failed_trajectories: bool = False,
+    good_thresh: float = 0.5,
 ) -> dict[str, float]:
     """Compute true unfiltered rollout metrics across all groups sampled in a step.
 
@@ -102,7 +103,7 @@ def compute_raw_rollout_metrics(
             n_insufficient_valid += 1
         else:
             check_r = group_valid if drop_failed_trajectories else [float(r) for r in rewards]
-            if check_r and all(r > 0.0 for r in check_r):
+            if check_r and all(r >= good_thresh for r in check_r):
                 n_all_good += 1
             else:
                 n_all_bad += 1
@@ -127,32 +128,17 @@ def compute_raw_rollout_metrics(
     }
 
 
-def compute_advantages(
-    trajectory_groups_P: list[TrajectoryGroup],
-    *,
-    drop_failed_trajectories: bool = False,
-    adv_norm: AdvNormMode = "none",
-    eps: float = 1e-8,
-) -> list[torch.Tensor]:
+def compute_advantages(trajectory_groups_P: list[TrajectoryGroup]) -> list[torch.Tensor]:
     """Compute advantages for each trajectory, centered within groups.
+
+    For orthogonal baseline / std normalization / causal turn discounting /
+    failed-trajectory exclusion controls, use :mod:`tinker_cookbook.rl.advantages`
+    (:class:`~tinker_cookbook.rl.advantages.AdvantageConfig` and
+    :func:`~tinker_cookbook.rl.advantages.build_training_datums`).
 
     Args:
         trajectory_groups_P (list[TrajectoryGroup]): Groups of trajectories,
             where each group's rewards are centered independently.
-        drop_failed_trajectories (bool): If True, exclude trajectories flagged
-            with ``metrics["rollout_failed"] > 0`` from group mean/std
-            computation and assign them 0 advantage. Groups with fewer than 2
-            valid trajectories receive all-zero advantages.
-        adv_norm (AdvNormMode): Advantage normalization mode:
-            - ``"none"``: per-group mean-only centering (GRPO default).
-            - ``"group"``: per-group mean centering + std division (``unbiased=False``).
-            - ``"batch"``: matches CAMEL-AI SETA / AReaL (``actor.group_size=1``,
-              ``adv_norm={mean_level: batch, std_level: batch}``): skips per-group
-              centering here and returns raw trajectory rewards so ``turn_discount``
-              discounts non-negative raw returns before global token-level batch
-              standardization in :func:`normalize_datum_advantages` (preventing
-              double-centering sign-flips on early turns of long failed trajectories).
-        eps (float): Small constant added to std denominator for numerical safety.
 
     Returns:
         list[torch.Tensor]: Per-group advantage tensors of shape ``(G,)``,
@@ -162,29 +148,7 @@ def compute_advantages(
 
     for traj_group in trajectory_groups_P:
         rewards_G = torch.tensor(traj_group.get_total_rewards(), dtype=torch.float32)
-        if drop_failed_trajectories:
-            valid_mask = torch.tensor(
-                [not is_failed_trajectory(m) for m in traj_group.metrics_G],
-                dtype=torch.bool,
-            )
-            advantages_G = torch.zeros_like(rewards_G)
-            if int(valid_mask.sum().item()) >= 2:
-                valid_rewards = rewards_G[valid_mask]
-                if adv_norm == "batch":
-                    # Raw non-centered rewards for SETA/AReaL batch standardization after turn_discount.
-                    advantages_G[valid_mask] = valid_rewards
-                else:
-                    centered = valid_rewards - valid_rewards.mean()
-                    if adv_norm == "group":
-                        centered = centered / (valid_rewards.std(unbiased=False) + eps)
-                    advantages_G[valid_mask] = centered
-        else:
-            if adv_norm == "batch":
-                advantages_G = rewards_G.clone()
-            else:
-                advantages_G = rewards_G - rewards_G.mean()
-                if adv_norm == "group":
-                    advantages_G = advantages_G / (rewards_G.std(unbiased=False) + eps)
+        advantages_G = rewards_G - rewards_G.mean()
         advantages_P.append(advantages_G)
 
     return advantages_P
@@ -240,45 +204,20 @@ def _flatten_chunks(chunks: list[tinker.ModelInputChunk]) -> FlatOb:
     return out
 
 
-def trajectory_to_data(
+def trajectory_to_datums_with_turn_advantages(
     traj: Trajectory,
-    traj_advantage: float,
-    *,
-    turn_discount: float = 1.0,
+    turn_advantages: Sequence[float],
 ) -> list[tinker.Datum]:
-    """Return one or more Datum objects corresponding to the trajectory.
+    """Convert one trajectory into prefix-merged ``tinker.Datum`` objects with per-turn advantages.
 
-    If the sequence grows by appending, i.e., each successive observation contains
-    the previous observation+action as a prefix, then we can return a single Datum.
-    However, if we get a sequence that's not an extension of the previous sequence,
-    then that results in a new Datum.
-
-    For example, let O1 denote a chunk of observation tokens, and let A1 denote an action.
-
-    Then let's say ob_ac_pairs is as follows.
-
-    (O1, A1)
-    (O1+A1+O2, A2)
-    (O3, A3)
-
-    Then we will merge the first two observation-action pairs into a single Datum,
-    and the last observation-action pair into a separate Datum.
-
-    Args:
-        traj (Trajectory): A single trajectory containing transitions
-            (observation-action pairs).
-        traj_advantage (float): The scalar advantage to assign to all action
-            tokens in this trajectory.
-        turn_discount (float): Per-turn geometric discount factor applied
-            backwards from the final transition (``turn_discount ** (T - 1 - i)``).
-            Default ``1.0`` assigns identical advantage to all turns.
-
-    Returns:
-        list[tinker.Datum]: One or more training datums, each containing
-            model input, targets, sampled log-probs, advantages, and masks.
+    ``turn_advantages`` must have length ``len(traj.transitions)``. Parse-error
+    masked turns receive ``mask=0.0`` and ``advantage=0.0``.
     """
-    if not math.isfinite(turn_discount) or turn_discount <= 0.0 or turn_discount > 1.0:
-        raise ValueError(f"turn_discount must be finite and in (0, 1], got {turn_discount!r}")
+    if len(turn_advantages) != len(traj.transitions):
+        raise ValueError(
+            f"turn_advantages length ({len(turn_advantages)}) != "
+            f"num transitions ({len(traj.transitions)})"
+        )
 
     class SequenceAccumulator:
         full_sequence: list[FlatObElem] = []
@@ -319,8 +258,7 @@ def trajectory_to_data(
         )
 
     data: list[tinker.Datum] = []
-    num_transitions = len(traj.transitions)
-    for t_idx, transition in enumerate(traj.transitions):
+    for transition, turn_adv in safezip(traj.transitions, turn_advantages):
         ob = transition.ob
         ob_flat = _flatten_chunks(ob.chunks)
         ac_with_logprobs = transition.ac
@@ -333,13 +271,9 @@ def trajectory_to_data(
             SequenceAccumulator.clear()
             delta_ob_flat = ob_flat
         delta_ob_len = _flat_ob_token_len(delta_ob_flat)
-        # Parse-error turns flagged for masking (ParseErrorPolicy.mask_error_turns)
-        # contribute no training signal: their action tokens get mask=0 and
-        # advantage=0, while surrounding turns train normally.
         masked = float(transition.metrics.get(PARSE_ERROR_MASKED_METRIC_KEY, 0.0)) >= 1.0
         action_mask = 0.0 if masked else 1.0
-        discount = turn_discount ** (num_transitions - 1 - t_idx) if turn_discount != 1.0 else 1.0
-        action_advantage = 0.0 if masked else float(traj_advantage) * discount
+        action_advantage = 0.0 if masked else float(turn_adv)
         SequenceAccumulator.full_sequence.extend(delta_ob_flat)
         SequenceAccumulator.full_sequence.extend(ac_with_logprobs.tokens)
         SequenceAccumulator.sampled_logprobs.extend(
@@ -358,12 +292,32 @@ def trajectory_to_data(
     return data
 
 
+def trajectory_to_data(traj: Trajectory, traj_advantage: float) -> list[tinker.Datum]:
+    """Return one or more Datum objects corresponding to the trajectory.
+
+    If the sequence grows by appending, i.e., each successive observation contains
+    the previous observation+action as a prefix, then we can return a single Datum.
+    However, if we get a sequence that's not an extension of the previous sequence,
+    then that results in a new Datum.
+
+    Args:
+        traj (Trajectory): A single trajectory containing transitions
+            (observation-action pairs).
+        traj_advantage (float): The scalar advantage to assign to all action
+            tokens in this trajectory.
+
+    Returns:
+        list[tinker.Datum]: One or more training datums, each containing
+            model input, targets, sampled log-probs, advantages, and masks.
+    """
+    return trajectory_to_datums_with_turn_advantages(
+        traj, [float(traj_advantage)] * len(traj.transitions)
+    )
+
+
 def assemble_training_data(
     trajectory_groups_P: list[TrajectoryGroup],
     advantages_P: list[torch.Tensor],
-    *,
-    drop_failed_trajectories: bool = False,
-    turn_discount: float = 1.0,
 ) -> tuple[list[tinker.Datum], list[dict[str, int]]]:
     """Convert trajectories to training data format.
 
@@ -372,11 +326,6 @@ def assemble_training_data(
             to convert into training datums.
         advantages_P (list[torch.Tensor]): Per-group advantage tensors,
             one per trajectory group, as returned by :func:`compute_advantages`.
-        drop_failed_trajectories (bool): If True, omit trajectories flagged
-            with ``metrics["rollout_failed"] > 0`` instead of emitting empty
-            placeholder datums.
-        turn_discount (float): Per-turn geometric discount factor forwarded to
-            :func:`trajectory_to_data`.
 
     Returns:
         tuple[list[tinker.Datum], list[dict[str, int]]]: A flat list of
@@ -389,15 +338,10 @@ def assemble_training_data(
     for i_group, (traj_group, advantages_G) in enumerate(
         safezip(trajectory_groups_P, advantages_P)
     ):
-        for i_traj, (traj, traj_advantage, traj_metrics) in enumerate(
-            safezip(traj_group.trajectories_G, advantages_G, traj_group.metrics_G)
+        for i_traj, (traj, traj_advantage) in enumerate(
+            safezip(traj_group.trajectories_G, advantages_G)
         ):
-            if drop_failed_trajectories and is_failed_trajectory(traj_metrics):
-                continue
-            # Build the full sequence from the trajectory
-            new_data = trajectory_to_data(
-                traj, float(traj_advantage), turn_discount=turn_discount
-            )
+            new_data = trajectory_to_data(traj, float(traj_advantage))
             data_D.extend(new_data)
             metadata_D.extend([{"group_idx": i_group, "traj_idx": i_traj} for _ in new_data])
 
@@ -435,7 +379,7 @@ def normalize_datum_advantages(
     flat = torch.cat(active_chunks)
     mean = flat.mean()
     std = flat.std(unbiased=False)
-    is_degenerate = float(std.item()) == 0.0
+    is_degenerate = bool((flat == flat[0]).all().item()) or float(std.item()) <= 1e-12
 
     normalized: list[tinker.Datum] = []
     for datum in data_D:

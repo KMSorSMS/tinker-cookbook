@@ -197,10 +197,12 @@ class BatchAnnotationTracker:
         *,
         producer: str = DEFAULT_PRODUCER,
         drop_failed_trajectories: bool = False,
+        advantage_config: Any | None = None,
     ) -> None:
         self.run_dir = Path(run_dir)
         self.producer = producer
         self.drop_failed_trajectories = drop_failed_trajectories
+        self.advantage_config = advantage_config
         self._lock = threading.Lock()
         # step -> {id(traj_group): list[surviving_episodes]}
         self._pending: dict[int, dict[int, list[vf.Episode]]] = {}
@@ -232,13 +234,20 @@ class BatchAnnotationTracker:
             episodes = step_groups.get(id(tg))
             if not episodes:
                 continue
-            rewards = tg.get_total_rewards()
-            advantages = _group_advantages(
-                rewards,
-                tg.metrics_G,
-                drop_failed_trajectories=self.drop_failed_trajectories,
-            )
-            for ep, adv in zip(episodes, advantages):
+            if self.advantage_config is not None:
+                from tinker_cookbook.rl.advantages import compute_scalar_advantages_for_display
+
+                advantages = compute_scalar_advantages_for_display(tg, self.advantage_config)
+            else:
+                rewards = tg.get_total_rewards()
+                advantages = _group_advantages(
+                    rewards,
+                    tg.metrics_G,
+                    drop_failed_trajectories=self.drop_failed_trajectories,
+                )
+            for ep, adv, m in zip(episodes, advantages, tg.metrics_G):
+                if self.drop_failed_trajectories and bool(m) and float(m.get("rollout_failed", 0.0)) > 0.0:
+                    continue
                 for trace in ep.traces:
                     if trace.id:
                         entries.append((trace.id, adv))

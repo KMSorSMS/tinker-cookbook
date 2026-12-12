@@ -29,7 +29,7 @@ from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
     set_vf_env,
 )
 from tinker_cookbook.rl import rollouts, train
-from tinker_cookbook.rl.data_processing import AdvNormMode
+from tinker_cookbook.rl.advantages import AdvBaselineMode, AdvNormMode, AdvStdNormMode
 from tinker_cookbook.rl.rollout_limits import TerminationRewardPolicy
 from tinker_cookbook.rl.rollout_strategy import RolloutStrategy
 from tinker_cookbook.rl.types import EnvGroupBuilder, TrajectoryGroup
@@ -75,6 +75,8 @@ class CLIConfig:
     drop_failed_trajectories: bool = False
     turn_discount: float = 1.0
     adv_norm: AdvNormMode = "none"
+    adv_baseline: AdvBaselineMode | None = None
+    adv_std_norm: AdvStdNormMode | None = None
     normalize_loss_by_active_tokens: bool = False
     compute_post_kl: bool = False
     load_checkpoint_path: str | None = None
@@ -176,6 +178,8 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         drop_failed_trajectories=cli_config.drop_failed_trajectories,
         turn_discount=cli_config.turn_discount,
         adv_norm=cli_config.adv_norm,
+        adv_baseline=cli_config.adv_baseline,
+        adv_std_norm=cli_config.adv_std_norm,
         normalize_loss_by_active_tokens=cli_config.normalize_loss_by_active_tokens,
         compute_post_kl=cli_config.compute_post_kl,
         load_checkpoint_path=cli_config.load_checkpoint_path,
@@ -226,7 +230,9 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     trace_dir = Path(log_path)
     write_lock = asyncio.Lock()
     annotation_tracker = BatchAnnotationTracker(
-        trace_dir, drop_failed_trajectories=cli_config.drop_failed_trajectories
+        trace_dir,
+        drop_failed_trajectories=cli_config.drop_failed_trajectories,
+        advantage_config=config.effective_advantage_config(),
     )
     set_batch_annotation_tracker(annotation_tracker)
 
