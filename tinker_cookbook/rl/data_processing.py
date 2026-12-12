@@ -31,7 +31,7 @@ def is_failed_trajectory(metrics: Mapping[str, Any] | None) -> bool:
     return bool(metrics) and float(metrics.get(ROLLOUT_FAILED_METRIC_KEY, 0.0)) > 0.0
 
 
-def _group_has_non_constant_rewards(
+def group_has_non_constant_rewards(
     group: TrajectoryGroup, *, drop_failed_trajectories: bool = False
 ) -> bool:
     """Return True if a group contains at least two distinct (valid) rewards."""
@@ -44,6 +44,80 @@ def _group_has_non_constant_rewards(
         ]
         return len(valid_rewards) >= 2 and not all_same(valid_rewards)
     return not all_same(rewards)
+
+
+def has_nonzero_advantage(data_D: Sequence[tinker.Datum]) -> bool:
+    """Return True if at least one active token (``mask > 0``) has a non-zero advantage."""
+    for datum in data_D:
+        mask = datum.loss_fn_inputs["mask"].to_torch() > 0
+        if not bool(mask.any().item()):
+            continue
+        adv = datum.loss_fn_inputs["advantages"].to_torch()
+        if bool((adv[mask] != 0).any().item()):
+            return True
+    return False
+
+
+def compute_raw_rollout_metrics(
+    trajectory_groups_P: Sequence[TrajectoryGroup],
+    *,
+    drop_failed_trajectories: bool = False,
+) -> dict[str, float]:
+    """Compute true unfiltered rollout metrics across all groups sampled in a step.
+
+    Logged before ``remove_constant_reward_groups`` so dashboards show the real
+    unbiased task pass rate and effective mixed-group retention rate alongside
+    the filtered training-batch metrics.
+    """
+    n_groups = len(trajectory_groups_P)
+    if n_groups == 0:
+        return {}
+    all_rewards: list[float] = []
+    valid_rewards: list[float] = []
+    n_failed = 0
+    n_mixed = 0
+    n_all_good = 0
+    n_all_bad = 0
+
+    for group in trajectory_groups_P:
+        rewards = group.get_total_rewards()
+        all_rewards.extend(float(r) for r in rewards)
+        group_valid: list[float] = []
+        for r, m in safezip(rewards, group.metrics_G):
+            if is_failed_trajectory(m):
+                n_failed += 1
+            else:
+                group_valid.append(float(r))
+        valid_rewards.extend(group_valid)
+
+        if group_has_non_constant_rewards(
+            group, drop_failed_trajectories=drop_failed_trajectories
+        ):
+            n_mixed += 1
+        else:
+            check_r = group_valid if drop_failed_trajectories else [float(r) for r in rewards]
+            if check_r and all(r > 0.0 for r in check_r):
+                n_all_good += 1
+            else:
+                n_all_bad += 1
+
+    n_total = len(all_rewards)
+    n_valid = len(valid_rewards)
+    return {
+        "env/all/raw_groups_sampled": float(n_groups),
+        "env/all/raw_effective_groups": float(n_mixed),
+        "env/all/raw_effective_group_frac": n_mixed / n_groups,
+        "env/all/raw_frac_mixed": n_mixed / n_groups,
+        "env/all/raw_frac_all_good": n_all_good / n_groups,
+        "env/all/raw_frac_all_bad": n_all_bad / n_groups,
+        "env/all/raw_reward_all_mean": (sum(all_rewards) / n_total) if n_total > 0 else 0.0,
+        "env/all/raw_reward_mean": (
+            (sum(valid_rewards) / n_valid)
+            if (drop_failed_trajectories and n_valid > 0)
+            else ((sum(all_rewards) / n_total) if n_total > 0 else 0.0)
+        ),
+        "env/all/raw_rollout_failed": (n_failed / n_total) if n_total > 0 else 0.0,
+    }
 
 
 def compute_advantages(
@@ -406,7 +480,7 @@ def remove_constant_reward_groups(
     """
     new_groups: list[TrajectoryGroup] = []
     for group in trajectory_groups_P:
-        if _group_has_non_constant_rewards(
+        if group_has_non_constant_rewards(
             group, drop_failed_trajectories=drop_failed_trajectories
         ):
             new_groups.append(group)
@@ -415,6 +489,29 @@ def remove_constant_reward_groups(
         return trajectory_groups_P[0:1]  # return singleton list in case empty
         # list will cause problems
     return new_groups
+
+
+def filter_non_constant_reward_groups_with_builders(
+    env_group_builders_P: Sequence[_TBuilder],
+    trajectory_groups_P: list[TrajectoryGroup],
+    *,
+    drop_failed_trajectories: bool = False,
+) -> tuple[list[_TBuilder], list[TrajectoryGroup]]:
+    """Strictly keep only non-constant-reward ``(builder, group)`` pairs.
+
+    Unlike :func:`remove_constant_reward_groups_with_builders`, this returns
+    ``([], [])`` when every group is uniform so callers can cleanly skip
+    ``forward_backward`` and ``optim_step`` instead of issuing a zero-gradient
+    AdamW update that coasts on prior-step momentum.
+    """
+    filtered_pairs = [
+        (builder, group)
+        for builder, group in safezip(env_group_builders_P, trajectory_groups_P)
+        if group_has_non_constant_rewards(
+            group, drop_failed_trajectories=drop_failed_trajectories
+        )
+    ]
+    return [b for b, _ in filtered_pairs], [g for _, g in filtered_pairs]
 
 
 def remove_constant_reward_groups_with_builders(
@@ -429,14 +526,12 @@ def remove_constant_reward_groups_with_builders(
     If all groups have uniform rewards, returns the first ``(builder, group)`` pair
     to match :func:`remove_constant_reward_groups`.
     """
-    filtered_pairs = [
-        (builder, group)
-        for builder, group in safezip(env_group_builders_P, trajectory_groups_P)
-        if _group_has_non_constant_rewards(
-            group, drop_failed_trajectories=drop_failed_trajectories
-        )
-    ]
-    if not filtered_pairs:
+    builders, groups = filter_non_constant_reward_groups_with_builders(
+        env_group_builders_P,
+        trajectory_groups_P,
+        drop_failed_trajectories=drop_failed_trajectories,
+    )
+    if not groups:
         logger.warning("All rewards are uniform. There will be no gradient")
         return list(env_group_builders_P[:1]), trajectory_groups_P[:1]
-    return [b for b, _ in filtered_pairs], [g for _, g in filtered_pairs]
+    return builders, groups

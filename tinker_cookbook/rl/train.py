@@ -36,9 +36,13 @@ from tinker_cookbook.rl.data_processing import (
     AdvNormMode,
     assemble_training_data,
     compute_advantages,
+    compute_raw_rollout_metrics,
+    filter_non_constant_reward_groups_with_builders,
+    group_has_non_constant_rewards,
+    has_nonzero_advantage,
     normalize_datum_advantages,
     remove_constant_reward_groups,  # noqa: F401
-    remove_constant_reward_groups_with_builders,
+    remove_constant_reward_groups_with_builders,  # noqa: F401
     scale_datum_advantages,
 )
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator, compute_trajectory_metrics
@@ -429,6 +433,19 @@ async def train_step(
             "train_step: no datums to train on; skipping this optimizer update "
             "(the step is counted, the policy is unchanged)"
         )
+        if metrics is not None:
+            metrics["optim/skipped_zero_adv"] = 1.0
+        return []
+    if not has_nonzero_advantage(data_D):
+        # Calling optim_step with all-zero gradients is NOT a no-op under AdamW:
+        # first-moment momentum m_t = beta1 * m_{t-1} and weight decay still move
+        # parameters along stale prior-step noise. Skip both fwd_bwd and optim_step.
+        logger.warning(
+            "train_step: all active advantages are zero; skipping forward_backward and "
+            "optim_step to prevent Adam momentum coasting (policy & optimizer unchanged)"
+        )
+        if metrics is not None:
+            metrics["optim/skipped_zero_adv"] = 1.0
         return []
     batches = split_list(data_D, min(num_substeps, len(data_D)))
 
@@ -675,6 +692,14 @@ class Config:
     kl_base_monitor_every: int = 0
     # Remove groups where all trajectories have identical reward.
     remove_constant_reward_groups: bool = False
+    # Dynamic Sampling refill (sync training): when True alongside
+    # ``remove_constant_reward_groups=True``, keep pulling additional groups from
+    # the dataset in exact-deficit waves until ``groups_per_batch`` genuinely
+    # mixed-reward groups are collected (matching SETA / AReaL should_accept_fn).
+    dynamic_sampling_refill: bool = False
+    # Safety cap on total groups rolled out per training step during dynamic
+    # refill, as a multiple of the base batch size (e.g. 6 * 8 = 48 max groups).
+    dynamic_sampling_max_groups_multiplier: int = 6
     # Tolerance for errors during rollouts (container crashes, sandbox flakes, etc.).
     # None (default): the model's default strategy (MinViableGroup for
     # thinkingmachines/Inkling models, FailFast for everything else; see
@@ -1987,6 +2012,7 @@ async def do_train_step_and_get_sampling_client(
     *,
     need_sampling_client: bool = True,
     start_batch: int = 0,
+    current_sampling_client: tinker.SamplingClient | None = None,
 ) -> tuple[tinker.SamplingClient | None, dict[str, Any]]:
     """Prepare a minibatch, run one training step, and return updated weights.
 
@@ -2055,6 +2081,11 @@ async def do_train_step_and_get_sampling_client(
         normalize_loss_by_active_tokens=config.normalize_loss_by_active_tokens,
         training_entropies_out=training_entropies_D,
     )
+
+    if not training_logprobs_D:
+        # train_step skipped (empty datums or all-zero advantages): weights did not
+        # change, so keep the current sampling client and avoid safezip mismatch.
+        return current_sampling_client, metrics
 
     sampling_client, full_batch_metrics = await compute_full_batch_metrics_and_get_sampling_client(
         training_client,
@@ -2155,6 +2186,28 @@ async def do_sync_training(
             training_client, checkpoint_mgr, start_batch, start_batch
         )
 
+    # Persistent builder cursor for sync dynamic sampling refill so rejected
+    # uniform/failed tasks advance cleanly through the dataset without repeating.
+    ds_batch_cursor = start_batch
+    ds_builder_buffer: list[EnvGroupBuilder] = []
+    base_groups_per_batch = (
+        len(dataset.get_batch(0)) if (dataset is not None and len(dataset) > 0) else 0
+    )
+
+    def _pull_builders(n_needed: int, step_idx: int) -> list[EnvGroupBuilder]:
+        nonlocal ds_batch_cursor
+        assert dataset is not None
+        total_ds_batches = len(dataset)
+        while len(ds_builder_buffer) < n_needed and ds_batch_cursor < total_ds_batches:
+            ds_builder_buffer.extend(dataset.get_batch(ds_batch_cursor))
+            ds_batch_cursor += 1
+        pulled = ds_builder_buffer[:n_needed]
+        del ds_builder_buffer[:n_needed]
+        for b in pulled:
+            if hasattr(b, "step"):
+                setattr(b, "step", step_idx)
+        return pulled
+
     for i_batch in range(start_batch, end_batch):
         step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         metrics: dict[str, Any] = {
@@ -2189,8 +2242,6 @@ async def do_sync_training(
                     trajectory_groups_P = tape_record.trajectory_groups
             else:
                 assert dataset is not None
-                # Get batch and sample trajectories
-                env_group_builders_P = dataset.get_batch(i_batch)
                 group_sampling_times: list[float] = []
 
                 async def _timed_group_rollout(
@@ -2216,24 +2267,102 @@ async def do_sync_training(
                     finally:
                         group_sampling_times.append(time.perf_counter() - t0)
 
-                async with trace.scope_span("sampling"):
-                    with _get_logtree_scope(
-                        output_dir=iter_dir,
-                        num_groups_to_log=config.num_groups_to_log,
-                        f_name="train",
-                        scope_name=f"RL Iteration {i_batch}",
-                        iteration=i_batch,
-                        store=ml_logger.store,
-                    ):
-                        # Note: do_remove_constant_reward_groups=False here because we remove
-                        # constant reward groups after all rollouts are collected (below)
-                        results_P = await gather_with_progress(
-                            (
-                                _timed_group_rollout(builder, i)
-                                for i, builder in enumerate(env_group_builders_P)
-                            ),
-                            desc=f"Sampling batch {i_batch}",
-                        )
+                use_refill = (
+                    config.dynamic_sampling_refill and config.remove_constant_reward_groups
+                )
+                if use_refill:
+                    first_wave = _pull_builders(base_groups_per_batch, i_batch)
+                    target_groups = len(first_wave)
+                    max_total_groups = target_groups * config.dynamic_sampling_max_groups_multiplier
+                    all_successful: list[tuple[EnvGroupBuilder, TrajectoryGroup]] = []
+                    accepted_pairs: list[tuple[EnvGroupBuilder, TrajectoryGroup]] = []
+                    total_attempted = 0
+                    wave_num = 0
+                    next_wave = first_wave
+
+                    async with trace.scope_span("sampling"):
+                        with _get_logtree_scope(
+                            output_dir=iter_dir,
+                            num_groups_to_log=config.num_groups_to_log,
+                            f_name="train",
+                            scope_name=f"RL Iteration {i_batch}",
+                            iteration=i_batch,
+                            store=ml_logger.store,
+                        ):
+                            while (
+                                next_wave
+                                and len(accepted_pairs) < target_groups
+                                and total_attempted < max_total_groups
+                            ):
+                                wave_start_idx = total_attempted
+                                wave_results = await gather_with_progress(
+                                    (
+                                        _timed_group_rollout(builder, wave_start_idx + i)
+                                        for i, builder in enumerate(next_wave)
+                                    ),
+                                    desc=(
+                                        f"Sampling batch {i_batch}"
+                                        if wave_num == 0
+                                        else f"Refilling batch {i_batch} wave {wave_num} ({len(accepted_pairs)}/{target_groups})"
+                                    ),
+                                )
+                                total_attempted += len(next_wave)
+                                wave_num += 1
+                                if error_counter is not None:
+                                    for result in wave_results:
+                                        error_counter.ingest(result)
+                                for builder, tg in safezip(next_wave, wave_results):
+                                    if tg is None:
+                                        continue
+                                    all_successful.append((builder, tg))
+                                    if group_has_non_constant_rewards(
+                                        tg,
+                                        drop_failed_trajectories=config.drop_failed_trajectories,
+                                    ):
+                                        accepted_pairs.append((builder, tg))
+                                deficit = target_groups - len(accepted_pairs)
+                                remaining_budget = max_total_groups - total_attempted
+                                if deficit > 0 and remaining_budget > 0:
+                                    next_wave = _pull_builders(
+                                        min(deficit, remaining_budget), i_batch
+                                    )
+                                else:
+                                    next_wave = []
+
+                    metrics["env/all/raw_refill_waves"] = float(wave_num)
+                    successful = all_successful
+                else:
+                    # Standard fixed-size sync batch sampling
+                    env_group_builders_P = dataset.get_batch(i_batch)
+                    async with trace.scope_span("sampling"):
+                        with _get_logtree_scope(
+                            output_dir=iter_dir,
+                            num_groups_to_log=config.num_groups_to_log,
+                            f_name="train",
+                            scope_name=f"RL Iteration {i_batch}",
+                            iteration=i_batch,
+                            store=ml_logger.store,
+                        ):
+                            # Note: do_remove_constant_reward_groups=False here because we remove
+                            # constant reward groups after all rollouts are collected (below)
+                            results_P = await gather_with_progress(
+                                (
+                                    _timed_group_rollout(builder, i)
+                                    for i, builder in enumerate(env_group_builders_P)
+                                ),
+                                desc=f"Sampling batch {i_batch}",
+                            )
+                    # Ingest error info from results
+                    if error_counter is not None:
+                        for result in results_P:
+                            error_counter.ingest(result)
+                    # Filter out None results (from errored or fully-failed groups)
+                    successful = [
+                        (builder, tg)
+                        for builder, tg in safezip(env_group_builders_P, results_P)
+                        if tg is not None
+                    ]
+
                 if group_sampling_times:
                     t_max = max(group_sampling_times)
                     t_min = min(group_sampling_times)
@@ -2244,17 +2373,6 @@ async def do_sync_training(
                     if t_mean > 0.0:
                         metrics["time/sampling_straggler_ratio"] = t_max / t_mean
 
-                # Ingest error info from results
-                if error_counter is not None:
-                    for result in results_P:
-                        error_counter.ingest(result)
-
-                # Filter out None results (from errored or fully-failed groups)
-                successful = [
-                    (builder, tg)
-                    for builder, tg in safezip(env_group_builders_P, results_P)
-                    if tg is not None
-                ]
                 batch_skipped = not successful
                 if batch_skipped:
                     logger.warning(f"Batch {i_batch}: all groups failed or filtered, skipping batch")
@@ -2281,6 +2399,13 @@ async def do_sync_training(
                         )
 
             if not batch_skipped:
+                # Always log true unfiltered rollout metrics BEFORE constant-reward filtering
+                metrics.update(
+                    compute_raw_rollout_metrics(
+                        trajectory_groups_P,
+                        drop_failed_trajectories=config.drop_failed_trajectories,
+                    )
+                )
                 _maybe_export_rollout_summary_jsonl(
                     config=config,
                     base_name="train",
@@ -2301,36 +2426,46 @@ async def do_sync_training(
 
                 if config.remove_constant_reward_groups:
                     env_group_builders_P, trajectory_groups_P = (
-                        remove_constant_reward_groups_with_builders(
+                        filter_non_constant_reward_groups_with_builders(
                             env_group_builders_P,
                             trajectory_groups_P,
                             drop_failed_trajectories=config.drop_failed_trajectories,
                         )
                     )
 
-                # Train step
-                sampling_client, train_step_metrics = await do_train_step_and_get_sampling_client(
-                    config,
-                    i_batch,
-                    training_client,
-                    checkpoint_mgr,
-                    kl_reference_client,
-                    tokenizer,
-                    env_group_builders_P,
-                    trajectory_groups_P,
-                    need_sampling_client=needs_sampling_client,
-                    start_batch=start_batch,
-                )
-
-                metrics.update(train_step_metrics)
-                if dataset is not None:
-                    dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
-
-                # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
-                if checkpoint_mgr is not None:
-                    await checkpoint_mgr.maybe_save_rolling_async(
-                        step=i_batch + 1, loop_state={"batch": i_batch + 1}
+                if not trajectory_groups_P:
+                    # Strictly skip training & optim_step when 0 mixed-reward groups survived
+                    # so AdamW never coasts on stale prior-step momentum with zero gradient.
+                    logger.warning(
+                        f"Batch {i_batch}: 0 non-constant-reward groups survived filtering; "
+                        "skipping train_step and optim_step (weights & Adam state preserved)"
                     )
+                    metrics["optim/skipped_zero_adv"] = 1.0
+                else:
+                    # Train step
+                    sampling_client, train_step_metrics = await do_train_step_and_get_sampling_client(
+                        config,
+                        i_batch,
+                        training_client,
+                        checkpoint_mgr,
+                        kl_reference_client,
+                        tokenizer,
+                        env_group_builders_P,
+                        trajectory_groups_P,
+                        need_sampling_client=needs_sampling_client,
+                        start_batch=start_batch,
+                        current_sampling_client=sampling_client,
+                    )
+
+                    metrics.update(train_step_metrics)
+                    if dataset is not None:
+                        dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
+
+                    # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
+                    if checkpoint_mgr is not None:
+                        await checkpoint_mgr.maybe_save_rolling_async(
+                            step=i_batch + 1, loop_state={"batch": i_batch + 1}
+                        )
 
         metrics.update(window.get_timing_metrics())
         metrics.update(compute_perf_metrics(metrics))
@@ -2394,6 +2529,14 @@ async def main(
         asyncio.run(main(config=config))
     """
 
+    if config.dynamic_sampling_max_groups_multiplier < 1:
+        raise ConfigurationError(
+            f"dynamic_sampling_max_groups_multiplier must be >= 1, got {config.dynamic_sampling_max_groups_multiplier!r}"
+        )
+    if config.dynamic_sampling_refill and not config.remove_constant_reward_groups:
+        raise ConfigurationError(
+            "dynamic_sampling_refill=True requires remove_constant_reward_groups=True"
+        )
     if config.lr_warmup_steps < 0:
         raise ConfigurationError(f"lr_warmup_steps must be >= 0, got {config.lr_warmup_steps!r}")
     if config.turn_discount <= 0.0:
@@ -2464,6 +2607,8 @@ async def main(
                 "kl_penalty_coef": config.kl_penalty_coef,
                 "kl_discount_factor": config.kl_discount_factor,
                 "remove_constant_reward_groups": config.remove_constant_reward_groups,
+                "dynamic_sampling_refill": config.dynamic_sampling_refill,
+                "dynamic_sampling_max_groups_multiplier": config.dynamic_sampling_max_groups_multiplier,
                 "drop_failed_trajectories": config.drop_failed_trajectories,
                 "turn_discount": config.turn_discount,
                 "adv_norm": config.adv_norm,

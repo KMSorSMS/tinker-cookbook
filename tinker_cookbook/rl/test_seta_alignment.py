@@ -32,6 +32,9 @@ from tinker_cookbook.recipes.verifiers_rl.trace_annotations import _group_advant
 from tinker_cookbook.rl.data_processing import (
     assemble_training_data,
     compute_advantages,
+    compute_raw_rollout_metrics,
+    filter_non_constant_reward_groups_with_builders,
+    has_nonzero_advantage,
     normalize_datum_advantages,
     remove_constant_reward_groups,
     remove_constant_reward_groups_with_builders,
@@ -39,11 +42,16 @@ from tinker_cookbook.rl.data_processing import (
     trajectory_to_data,
 )
 from tinker_cookbook.rl.train import (
+    Config,
+    do_sync_training,
+    do_train_step_and_get_sampling_client,
     effective_learning_rate,
     train_step,
 )
 from tinker_cookbook.rl.types import (
     EnvGroupBuilder,
+    RLDataset,
+    RLDatasetBuilder,
     Trajectory,
     TrajectoryGroup,
     Transition,
@@ -354,3 +362,243 @@ class TestLrWarmup:
         assert effective_learning_rate(base, step=2, warmup_steps=3) == pytest.approx(base)
         assert effective_learning_rate(base, step=10, warmup_steps=3) == pytest.approx(base)
         assert math.isfinite(effective_learning_rate(base, step=0, warmup_steps=3))
+        # Official SETA: int(0.001 * 40 * 570) = 22 steps
+        assert effective_learning_rate(base, step=0, warmup_steps=22) == pytest.approx(base / 22.0)
+        assert effective_learning_rate(base, step=21, warmup_steps=22) == pytest.approx(base)
+
+
+class TestZeroAdvantageSkipAndRawMetrics:
+    def test_train_step_skips_fwd_bwd_and_optim_on_all_zero_advantages(self) -> None:
+        tg = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[10, 11]]), _make_prefix_traj([[20, 21]])],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        adv_P = compute_advantages([tg])
+        data_D, _ = assemble_training_data([tg], adv_P)
+        assert not has_nonzero_advantage(data_D)
+
+        calls = {"fwd_bwd": 0, "optim": 0}
+
+        class _BoomClient:
+            async def forward_backward_async(self, *args: Any, **kwargs: Any) -> Any:
+                calls["fwd_bwd"] += 1
+                raise AssertionError("forward_backward_async must not be called on zero advantages")
+
+            async def optim_step_async(self, *args: Any, **kwargs: Any) -> Any:
+                calls["optim"] += 1
+                raise AssertionError("optim_step_async must not be called on zero advantages")
+
+        metrics: dict[str, Any] = {}
+        out = asyncio.run(
+            train_step(
+                data_D=data_D,
+                training_client=_BoomClient(),  # type: ignore[arg-type]
+                learning_rate=1.7e-5,
+                num_substeps=1,
+                loss_fn="ppo",
+                metrics=metrics,
+            )
+        )
+        assert out == []
+        assert calls == {"fwd_bwd": 0, "optim": 0}
+        assert metrics["optim/skipped_zero_adv"] == 1.0
+
+    def test_strict_filter_returns_empty_instead_of_singleton(self) -> None:
+        g_bad = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[10]]), _make_prefix_traj([[11]])],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        g_good_with_fail = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[20]]), _make_prefix_traj([[21]]), _make_failed_traj()],
+            final_rewards_G=[1.0, 1.0, 0.0],
+            metrics_G=[{}, {}, {"rollout_failed": 1.0}],
+        )
+        b_out, g_out = filter_non_constant_reward_groups_with_builders(
+            [_DummyBuilder("b1"), _DummyBuilder("b2")],
+            [g_bad, g_good_with_fail],
+            drop_failed_trajectories=True,
+        )
+        assert b_out == []
+        assert g_out == []
+
+    def test_compute_raw_rollout_metrics_before_filtering(self) -> None:
+        g_mixed = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[10]]), _make_prefix_traj([[11]])],
+            final_rewards_G=[1.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        g_all_bad = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[20]]), _make_prefix_traj([[21]])],
+            final_rewards_G=[0.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        g_all_good_plus_fail = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[30]]), _make_prefix_traj([[31]]), _make_failed_traj()],
+            final_rewards_G=[1.0, 1.0, 0.0],
+            metrics_G=[{}, {}, {"rollout_failed": 1.0}],
+        )
+        m = compute_raw_rollout_metrics(
+            [g_mixed, g_all_bad, g_all_good_plus_fail],
+            drop_failed_trajectories=True,
+        )
+        assert m["env/all/raw_groups_sampled"] == 3.0
+        assert m["env/all/raw_effective_groups"] == 1.0
+        assert m["env/all/raw_effective_group_frac"] == pytest.approx(1.0 / 3.0)
+        assert m["env/all/raw_frac_mixed"] == pytest.approx(1.0 / 3.0)
+        assert m["env/all/raw_frac_all_good"] == pytest.approx(1.0 / 3.0)
+        assert m["env/all/raw_frac_all_bad"] == pytest.approx(1.0 / 3.0)
+        # 6 valid trajectories: [1, 0, 0, 0, 1, 1] -> mean = 3/6 = 0.5
+        assert m["env/all/raw_reward_mean"] == pytest.approx(0.5)
+        # 7 total trajectories (including 1 failed=0.0) -> mean = 3/7
+        assert m["env/all/raw_reward_all_mean"] == pytest.approx(3.0 / 7.0)
+        assert m["env/all/raw_rollout_failed"] == pytest.approx(1.0 / 7.0)
+
+
+class TestDynamicSamplingRefill:
+    def test_sync_refill_collects_target_mixed_groups_and_skips_when_none(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        from tinker_cookbook.rl import train as train_mod
+
+        class _StepBuilder(EnvGroupBuilder):
+            def __init__(self, tag: str, rewards: list[float], step: int = 0):
+                self.tag = tag
+                self.rewards = rewards
+                self.step = step
+
+            async def make_envs(self):  # type: ignore[override]
+                return []
+
+            def logging_tags(self) -> list[str]:
+                return [self.tag]
+
+        # Batch size = 2.
+        # Step 0 should need 2 waves:
+        #   wave 0: [all-bad, mixed-A] -> 1 mixed, deficit=1
+        #   wave 1: [mixed-B]          -> 2 mixed, DONE!
+        # Step 1 hits only all-bad groups up to multiplier=2 (4 groups) -> 0 mixed -> skip optim_step!
+        all_tasks = [
+            _StepBuilder("t0_bad", [0.0, 0.0], step=0),
+            _StepBuilder("t1_mixA", [1.0, 0.0], step=0),
+            _StepBuilder("t2_mixB", [1.0, 0.0], step=1),
+            _StepBuilder("t3_bad", [0.0, 0.0], step=1),
+            _StepBuilder("t4_bad", [0.0, 0.0], step=2),
+            _StepBuilder("t5_bad", [0.0, 0.0], step=2),
+            _StepBuilder("t6_bad", [0.0, 0.0], step=3),
+            _StepBuilder("t7_bad", [0.0, 0.0], step=3),
+        ]
+
+        class _FakeDataset(RLDataset):
+            def __len__(self) -> int:
+                return len(all_tasks) // 2
+
+            def get_batch(self, index: int):
+                return all_tasks[index * 2 : (index + 1) * 2]
+
+        class _FakeDatasetBuilder(RLDatasetBuilder):
+            async def __call__(self):
+                return _FakeDataset(), None
+
+        observed_builder_steps: list[tuple[str, int]] = []
+
+        async def _fake_rollout(sampling_client, builder, **kwargs):
+            del sampling_client, kwargs
+            observed_builder_steps.append((builder.tag, builder.step))
+            return TrajectoryGroup(
+                trajectories_G=[_make_prefix_traj([[10, 11]]) for _ in builder.rewards],
+                final_rewards_G=list(builder.rewards),
+                metrics_G=[{} for _ in builder.rewards],
+            )
+
+        train_calls: list[tuple[int, list[str]]] = []
+
+        async def _fake_train_and_sample(
+            config,
+            i_batch,
+            training_client,
+            checkpoint_mgr,
+            kl_ref,
+            tokenizer,
+            builders,
+            groups,
+            **kwargs,
+        ):
+            del config, training_client, checkpoint_mgr, kl_ref, tokenizer, groups, kwargs
+            train_calls.append((i_batch, [b.tag for b in builders]))
+            return "sampler_updated", {"optim/grad_norm": 0.25}
+
+        async def _fake_save_ckpt(*args, **kwargs):
+            return "sampler_init", {}
+
+        monkeypatch.setattr(train_mod, "do_group_rollout_and_filter_constant_reward", _fake_rollout)
+        monkeypatch.setattr(train_mod, "do_train_step_and_get_sampling_client", _fake_train_and_sample)
+        monkeypatch.setattr(train_mod, "save_checkpoint_and_get_sampling_client", _fake_save_ckpt)
+
+        logged_steps: list[tuple[int, dict[str, Any]]] = []
+
+        class _FakeLogger:
+            store = None
+
+            def log_metrics(self, m: dict[str, Any], step: int) -> None:
+                logged_steps.append((step, dict(m)))
+
+        class _FakeCkptMgr:
+            async def maybe_save_rolling_async(self, **kwargs: Any) -> None:
+                return None
+
+        cfg = Config(
+            learning_rate=1.7e-5,
+            lr_warmup_steps=22,
+            dataset_builder=_FakeDatasetBuilder(),
+            model_name="Qwen/Qwen3-8B",
+            recipe_name="test_refill",
+            max_tokens=4096,
+            log_path=str(tmp_path),
+            eval_every=0,
+            save_every=0,
+            num_groups_to_log=0,
+            rollout_json_export=False,
+            remove_constant_reward_groups=True,
+            dynamic_sampling_refill=True,
+            dynamic_sampling_max_groups_multiplier=2,
+            drop_failed_trajectories=True,
+            turn_discount=0.9,
+            adv_norm="batch",
+            normalize_loss_by_active_tokens=True,
+        )
+
+        asyncio.run(
+            do_sync_training(
+                start_batch=0,
+                end_batch=2,
+                num_batches=2,
+                config=cfg,
+                training_client=None,  # type: ignore[arg-type]
+                kl_reference_client=None,
+                evaluators=[],
+                dataset=_FakeDataset(),
+                ml_logger=_FakeLogger(),  # type: ignore[arg-type]
+                tokenizer=None,  # type: ignore[arg-type]
+                checkpoint_mgr=_FakeCkptMgr(),  # type: ignore[arg-type]
+            )
+        )
+
+        # Step 0 refilled across 2 waves (t0_bad, t1_mixA -> t2_mixB) and trained on BOTH mixed groups!
+        assert train_calls == [(0, ["t1_mixA", "t2_mixB"])]
+        # Builder steps were stamped to the active training step (t2_mixB came from ds batch 1 -> stamped 0!)
+        assert ("t2_mixB", 0) in observed_builder_steps
+        # Step 1 sampled 4 all-bad groups (2 * multiplier=2) and SKIPPED train_step completely!
+        assert len(logged_steps) == 2
+        s0_metrics = logged_steps[0][1]
+        s1_metrics = logged_steps[1][1]
+        assert s0_metrics["env/all/raw_groups_sampled"] == 3.0
+        assert s0_metrics["env/all/raw_effective_groups"] == 2.0
+        assert s0_metrics["env/all/raw_refill_waves"] == 2.0
+        assert s0_metrics["optim/lr"] == pytest.approx(1.7e-5 / 22.0)
+        assert s1_metrics["env/all/raw_groups_sampled"] == 4.0
+        assert s1_metrics["env/all/raw_effective_groups"] == 0.0
+        assert s1_metrics["optim/skipped_zero_adv"] == 1.0
+        assert s1_metrics["optim/lr"] == pytest.approx(2.0 * 1.7e-5 / 22.0)
+

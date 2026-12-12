@@ -68,6 +68,8 @@ class CLIConfig:
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: str | None = None  # optional JSON dict or @/path/to/file.json forwarded to train.Config.loss_fn_config
     remove_constant_reward_groups: bool = False
+    dynamic_sampling_refill: bool = False
+    dynamic_sampling_max_groups_multiplier: int = 6
     drop_failed_trajectories: bool = False
     turn_discount: float = 1.0
     adv_norm: AdvNormMode = "none"
@@ -165,6 +167,8 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         loss_fn=cli_config.loss_fn,
         loss_fn_config=loss_fn_config,
         remove_constant_reward_groups=cli_config.remove_constant_reward_groups,
+        dynamic_sampling_refill=cli_config.dynamic_sampling_refill,
+        dynamic_sampling_max_groups_multiplier=cli_config.dynamic_sampling_max_groups_multiplier,
         drop_failed_trajectories=cli_config.drop_failed_trajectories,
         turn_discount=cli_config.turn_discount,
         adv_norm=cli_config.adv_norm,
