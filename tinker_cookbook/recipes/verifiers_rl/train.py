@@ -71,6 +71,7 @@ class CLIConfig:
     dynamic_sampling_refill: bool = False
     dynamic_sampling_max_groups_multiplier: int = 6
     dynamic_sampling_max_inflight_groups: int = 0
+    dynamic_sampling_max_straggler_rewinds: int = 1
     drop_failed_trajectories: bool = False
     turn_discount: float = 1.0
     adv_norm: AdvNormMode = "none"
@@ -171,6 +172,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         dynamic_sampling_refill=cli_config.dynamic_sampling_refill,
         dynamic_sampling_max_groups_multiplier=cli_config.dynamic_sampling_max_groups_multiplier,
         dynamic_sampling_max_inflight_groups=cli_config.dynamic_sampling_max_inflight_groups,
+        dynamic_sampling_max_straggler_rewinds=cli_config.dynamic_sampling_max_straggler_rewinds,
         drop_failed_trajectories=cli_config.drop_failed_trajectories,
         turn_discount=cli_config.turn_discount,
         adv_norm=cli_config.adv_norm,
@@ -273,14 +275,25 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
             await append_episode(trace_dir, episode, write_lock)
 
         slots = vf_builder.vf_env.slots(vf_builder.task, cli_config.group_size)
-        episodes = await asyncio.gather(
-            *(
+        slot_tasks = [
+            asyncio.create_task(
                 vf_builder.vf_env.run_slot(
                     slot, _make_ctx(slot_idx), rollout_semaphore, on_complete=save_episode
                 )
-                for slot_idx, slot in enumerate(slots)
             )
-        )
+            for slot_idx, slot in enumerate(slots)
+        ]
+        try:
+            episodes = await asyncio.gather(*slot_tasks)
+        except BaseException:
+            # Ensure every active slot (and its sandbox teardown finally-block) finishes
+            # unwinding before returning to the caller, rather than returning early on the
+            # first cancelled semaphore-parked slot.
+            for st in slot_tasks:
+                if not st.done():
+                    st.cancel()
+            await asyncio.gather(*slot_tasks, return_exceptions=True)
+            raise
         traj_group = convert_episodes_to_trajectory_group(episodes)
         if step is not None:
             annotation_tracker.record_group(step, traj_group, episodes)

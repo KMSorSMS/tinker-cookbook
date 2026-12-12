@@ -6,6 +6,7 @@ and assembling training batches.
 """
 
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, TypeVar
 
@@ -78,6 +79,7 @@ def compute_raw_rollout_metrics(
     n_mixed = 0
     n_all_good = 0
     n_all_bad = 0
+    n_insufficient_valid = 0
 
     for group in trajectory_groups_P:
         rewards = group.get_total_rewards()
@@ -94,6 +96,10 @@ def compute_raw_rollout_metrics(
             group, drop_failed_trajectories=drop_failed_trajectories
         ):
             n_mixed += 1
+        elif drop_failed_trajectories and len(group_valid) < 2:
+            # Too few valid trajectories to form a contrast (0 or 1 surviving);
+            # track separately rather than conflating infra outages with all_good/all_bad.
+            n_insufficient_valid += 1
         else:
             check_r = group_valid if drop_failed_trajectories else [float(r) for r in rewards]
             if check_r and all(r > 0.0 for r in check_r):
@@ -103,6 +109,10 @@ def compute_raw_rollout_metrics(
 
     n_total = len(all_rewards)
     n_valid = len(valid_rewards)
+    if drop_failed_trajectories:
+        raw_reward_mean = (sum(valid_rewards) / n_valid) if n_valid > 0 else 0.0
+    else:
+        raw_reward_mean = (sum(all_rewards) / n_total) if n_total > 0 else 0.0
     return {
         "env/all/raw_groups_sampled": float(n_groups),
         "env/all/raw_effective_groups": float(n_mixed),
@@ -110,12 +120,9 @@ def compute_raw_rollout_metrics(
         "env/all/raw_frac_mixed": n_mixed / n_groups,
         "env/all/raw_frac_all_good": n_all_good / n_groups,
         "env/all/raw_frac_all_bad": n_all_bad / n_groups,
+        "env/all/raw_frac_insufficient_valid": n_insufficient_valid / n_groups,
         "env/all/raw_reward_all_mean": (sum(all_rewards) / n_total) if n_total > 0 else 0.0,
-        "env/all/raw_reward_mean": (
-            (sum(valid_rewards) / n_valid)
-            if (drop_failed_trajectories and n_valid > 0)
-            else ((sum(all_rewards) / n_total) if n_total > 0 else 0.0)
-        ),
+        "env/all/raw_reward_mean": raw_reward_mean,
         "env/all/raw_rollout_failed": (n_failed / n_total) if n_total > 0 else 0.0,
     }
 
@@ -136,11 +143,15 @@ def compute_advantages(
             with ``metrics["rollout_failed"] > 0`` from group mean/std
             computation and assign them 0 advantage. Groups with fewer than 2
             valid trajectories receive all-zero advantages.
-        adv_norm (AdvNormMode): Group-level normalization mode. ``"group"``
-            divides each group's centered advantages by its reward std
-            (``unbiased=False``); ``"none"`` and ``"batch"`` perform mean-only
-            centering here (batch-level token standardization is performed on
-            assembled datums via :func:`normalize_datum_advantages`).
+        adv_norm (AdvNormMode): Advantage normalization mode:
+            - ``"none"``: per-group mean-only centering (GRPO default).
+            - ``"group"``: per-group mean centering + std division (``unbiased=False``).
+            - ``"batch"``: matches CAMEL-AI SETA / AReaL (``actor.group_size=1``,
+              ``adv_norm={mean_level: batch, std_level: batch}``): skips per-group
+              centering here and returns raw trajectory rewards so ``turn_discount``
+              discounts non-negative raw returns before global token-level batch
+              standardization in :func:`normalize_datum_advantages` (preventing
+              double-centering sign-flips on early turns of long failed trajectories).
         eps (float): Small constant added to std denominator for numerical safety.
 
     Returns:
@@ -159,14 +170,21 @@ def compute_advantages(
             advantages_G = torch.zeros_like(rewards_G)
             if int(valid_mask.sum().item()) >= 2:
                 valid_rewards = rewards_G[valid_mask]
-                centered = valid_rewards - valid_rewards.mean()
-                if adv_norm == "group":
-                    centered = centered / (valid_rewards.std(unbiased=False) + eps)
-                advantages_G[valid_mask] = centered
+                if adv_norm == "batch":
+                    # Raw non-centered rewards for SETA/AReaL batch standardization after turn_discount.
+                    advantages_G[valid_mask] = valid_rewards
+                else:
+                    centered = valid_rewards - valid_rewards.mean()
+                    if adv_norm == "group":
+                        centered = centered / (valid_rewards.std(unbiased=False) + eps)
+                    advantages_G[valid_mask] = centered
         else:
-            advantages_G = rewards_G - rewards_G.mean()
-            if adv_norm == "group":
-                advantages_G = advantages_G / (rewards_G.std(unbiased=False) + eps)
+            if adv_norm == "batch":
+                advantages_G = rewards_G.clone()
+            else:
+                advantages_G = rewards_G - rewards_G.mean()
+                if adv_norm == "group":
+                    advantages_G = advantages_G / (rewards_G.std(unbiased=False) + eps)
         advantages_P.append(advantages_G)
 
     return advantages_P
@@ -259,8 +277,8 @@ def trajectory_to_data(
         list[tinker.Datum]: One or more training datums, each containing
             model input, targets, sampled log-probs, advantages, and masks.
     """
-    if turn_discount <= 0.0:
-        raise ValueError(f"turn_discount must be > 0, got {turn_discount!r}")
+    if not math.isfinite(turn_discount) or turn_discount <= 0.0 or turn_discount > 1.0:
+        raise ValueError(f"turn_discount must be finite and in (0, 1], got {turn_discount!r}")
 
     class SequenceAccumulator:
         full_sequence: list[FlatObElem] = []

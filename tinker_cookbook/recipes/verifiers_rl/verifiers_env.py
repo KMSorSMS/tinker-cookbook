@@ -143,9 +143,10 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
     branches = [b for b in trace.branches if b.trainable]
     if not branches:
         if trace.branches:
-            raise ValueError(
-                "trace's only branches are compaction attempts the harness never resumed "
-                "from; verifiers marks them non-trainable and this recipe cannot train them"
+            logger.warning(
+                "trace's only branches (%d) are non-trainable compaction attempts; "
+                "marking episode as rollout_failed instead of aborting group",
+                len(trace.branches),
             )
         return failed, trace.reward, _trace_metrics(trace, failed=True)
 

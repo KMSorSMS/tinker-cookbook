@@ -126,11 +126,18 @@ class FailFast(RolloutStrategy):
         from tinker_cookbook.rl.rollouts import do_single_rollout
 
         envs = await env_group_builder.make_envs()
-        trajectories: list[Trajectory] = list(
-            await asyncio.gather(
-                *[do_single_rollout(_policy_for_trajectory(policy, idx), env) for idx, env in enumerate(envs)]
-            )
-        )
+        tasks = [
+            asyncio.create_task(do_single_rollout(_policy_for_trajectory(policy, idx), env))
+            for idx, env in enumerate(envs)
+        ]
+        try:
+            trajectories: list[Trajectory] = list(await asyncio.gather(*tasks))
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return RolloutResult(trajectories=trajectories, envs=envs, errors=[])
 
 
@@ -215,59 +222,66 @@ class RetryOnFailure(RolloutStrategy):
         retries_remaining = self.max_retries
         pending: set[asyncio.Task[Trajectory]] = set(task_to_entry.keys())
 
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                idx, env, attempt = task_to_entry[task]
-                try:
-                    traj = task.result()
-                    completed[idx] = (traj, env)
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    # Never swallow cancellation — cancel remaining and propagate
-                    for t in pending:
-                        t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    raise
-                except Exception as exc:
-                    is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
-                    label = "timed out" if is_timeout else "failed"
-                    logger.warning(
-                        "Trajectory %s (%s): %s (retries_remaining=%d)",
-                        label,
-                        type(exc).__name__,
-                        exc,
-                        retries_remaining,
-                    )
-                    errors.append(
-                        RolloutError(
-                            error_type=type(exc).__name__,
-                            error_message=str(exc),
-                        )
-                    )
-                    if retries_remaining > 0:
-                        retries_remaining -= 1
-                        # Create a fresh env for retry.
-                        # Note: make_envs() creates a full group but we only need one.
-                        # The extras are cheap Python objects for most envs; for sandbox
-                        # envs the unused containers get GC'd.
-                        new_envs = await env_group_builder.make_envs()
-                        new_env = new_envs[0]
-                        next_attempt = attempt + 1
-                        new_task = _launch(idx, new_env, next_attempt)
-                        task_to_entry[new_task] = (idx, new_env, next_attempt)
-                        pending.add(new_task)
-                    else:
-                        # Budget exhausted — cancel remaining and re-raise.
-                        # This avoids partial-group bias from training on an
-                        # incomplete group of trajectories.
-                        logger.error(
-                            "Retry budget exhausted (%d retries), cancelling remaining tasks",
-                            self.max_retries,
-                        )
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    idx, env, attempt = task_to_entry[task]
+                    try:
+                        traj = task.result()
+                        completed[idx] = (traj, env)
+                    except (asyncio.CancelledError, KeyboardInterrupt):
+                        # Never swallow cancellation — cancel remaining and propagate
                         for t in pending:
                             t.cancel()
                         await asyncio.gather(*pending, return_exceptions=True)
-                        raise exc
+                        raise
+                    except Exception as exc:
+                        is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                        label = "timed out" if is_timeout else "failed"
+                        logger.warning(
+                            "Trajectory %s (%s): %s (retries_remaining=%d)",
+                            label,
+                            type(exc).__name__,
+                            exc,
+                            retries_remaining,
+                        )
+                        errors.append(
+                            RolloutError(
+                                error_type=type(exc).__name__,
+                                error_message=str(exc),
+                            )
+                        )
+                        if retries_remaining > 0:
+                            retries_remaining -= 1
+                            # Create a fresh env for retry.
+                            # Note: make_envs() creates a full group but we only need one.
+                            # The extras are cheap Python objects for most envs; for sandbox
+                            # envs the unused containers get GC'd.
+                            new_envs = await env_group_builder.make_envs()
+                            new_env = new_envs[0]
+                            next_attempt = attempt + 1
+                            new_task = _launch(idx, new_env, next_attempt)
+                            task_to_entry[new_task] = (idx, new_env, next_attempt)
+                            pending.add(new_task)
+                        else:
+                            # Budget exhausted — cancel remaining and re-raise.
+                            # This avoids partial-group bias from training on an
+                            # incomplete group of trajectories.
+                            logger.error(
+                                "Retry budget exhausted (%d retries), cancelling remaining tasks",
+                                self.max_retries,
+                            )
+                            for t in pending:
+                                t.cancel()
+                            await asyncio.gather(*pending, return_exceptions=True)
+                            raise exc
+        except BaseException:
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
 
         ordered = [completed[idx] for idx in sorted(completed)]
         return RolloutResult(
@@ -394,57 +408,64 @@ class MinViableGroup(RolloutStrategy):
         retries_remaining = self.max_retries
         pending: set[asyncio.Task[Trajectory]] = set(task_to_env.keys())
 
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                try:
-                    traj = task.result()
-                    trajectories.append(traj)
-                    surviving_envs.append(task_to_env[task])
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    # Never swallow cancellation — cancel remaining and propagate
-                    for t in pending:
-                        t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    raise
-                except Exception as exc:
-                    is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
-                    label = "timed out" if is_timeout else "failed"
-                    errors.append(
-                        RolloutError(
-                            error_type=type(exc).__name__,
-                            error_message=str(exc),
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        traj = task.result()
+                        trajectories.append(traj)
+                        surviving_envs.append(task_to_env[task])
+                    except (asyncio.CancelledError, KeyboardInterrupt):
+                        # Never swallow cancellation — cancel remaining and propagate
+                        for t in pending:
+                            t.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        raise
+                    except Exception as exc:
+                        is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
+                        label = "timed out" if is_timeout else "failed"
+                        errors.append(
+                            RolloutError(
+                                error_type=type(exc).__name__,
+                                error_message=str(exc),
+                            )
                         )
-                    )
-                    # Retry only while the floor is unmet: once enough
-                    # trajectories succeeded, a partial group is acceptable
-                    # and further retries would only add latency.
-                    if len(trajectories) < floor and retries_remaining > 0:
-                        retries_remaining -= 1
-                        logger.warning(
-                            "Trajectory %s (%s): %s — retrying (retries_remaining=%d)",
-                            label,
-                            type(exc).__name__,
-                            exc,
-                            retries_remaining,
-                        )
-                        new_envs = await env_group_builder.make_envs()
-                        new_env = new_envs[0]
-                        new_task = _launch(new_env)
-                        task_to_env[new_task] = new_env
-                        pending.add(new_task)
-                    else:
-                        logger.warning(
-                            "Trajectory %s (%s): %s — not retried (%d/%d succeeded, "
-                            "floor=%d, retries_remaining=%d)",
-                            label,
-                            type(exc).__name__,
-                            exc,
-                            len(trajectories),
-                            group_size,
-                            floor,
-                            retries_remaining,
-                        )
+                        # Retry only while the floor is unmet: once enough
+                        # trajectories succeeded, a partial group is acceptable
+                        # and further retries would only add latency.
+                        if len(trajectories) < floor and retries_remaining > 0:
+                            retries_remaining -= 1
+                            logger.warning(
+                                "Trajectory %s (%s): %s — retrying (retries_remaining=%d)",
+                                label,
+                                type(exc).__name__,
+                                exc,
+                                retries_remaining,
+                            )
+                            new_envs = await env_group_builder.make_envs()
+                            new_env = new_envs[0]
+                            new_task = _launch(new_env)
+                            task_to_env[new_task] = new_env
+                            pending.add(new_task)
+                        else:
+                            logger.warning(
+                                "Trajectory %s (%s): %s — not retried (%d/%d succeeded, "
+                                "floor=%d, retries_remaining=%d)",
+                                label,
+                                type(exc).__name__,
+                                exc,
+                                len(trajectories),
+                                group_size,
+                                floor,
+                                retries_remaining,
+                            )
+        except BaseException:
+            if pending:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
 
         if len(trajectories) < floor:
             raise AllTrajectoriesFailedError(

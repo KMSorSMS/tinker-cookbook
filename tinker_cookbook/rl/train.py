@@ -449,6 +449,16 @@ async def train_step(
         return []
     batches = split_list(data_D, min(num_substeps, len(data_D)))
 
+    active_substeps = [has_nonzero_advantage(b) for b in batches]
+    if not any(active_substeps):
+        logger.warning(
+            "train_step: all substeps have zero active advantages; skipping forward_backward and "
+            "optim_step to prevent Adam momentum coasting (policy & optimizer unchanged)"
+        )
+        if metrics is not None:
+            metrics["optim/skipped_zero_adv"] = 1.0
+        return []
+
     adam_params = tinker.AdamParams(
         learning_rate=learning_rate,
         beta1=adam_beta1,
@@ -461,6 +471,7 @@ async def train_step(
     collected_entropies: list[torch.Tensor] = []
     all_have_entropies = True
     fwd_bwd_results: list[tinker.ForwardBackwardOutput] = []
+    fwd_bwd_action_tokens: list[int] = []
     action_tokens_per_batch: list[int] = [_count_action_tokens(b) for b in batches]
     optim_metrics_list: list[dict[str, float] | None] = []
 
@@ -470,37 +481,50 @@ async def train_step(
             batch = scale_datum_advantages(batch, 1.0 / action_tokens_per_batch[batch_idx])
         return [_remove_mask(d) for d in batch]
 
+    async def _enqueue_substep(batch_idx: int):
+        send = _prepare_send_batch(batch_idx)
+        if active_substeps[batch_idx]:
+            fb = await training_client.forward_backward_async(
+                send, loss_fn=loss_fn, loss_fn_config=loss_fn_config
+            )
+            opt = await training_client.optim_step_async(adam_params)
+            return fb, opt
+        logger.warning(
+            "train_step: substep %d/%d has all-zero advantages; running forward-only and skipping optim_step",
+            batch_idx,
+            len(batches),
+        )
+        fb = await training_client.forward_async(
+            send, loss_fn=loss_fn, loss_fn_config=loss_fn_config
+        )
+        return fb, None
+
     # Enqueue first batch
-    fwd_bwd_future = await training_client.forward_backward_async(
-        _prepare_send_batch(0), loss_fn=loss_fn, loss_fn_config=loss_fn_config
-    )
-    optim_future = await training_client.optim_step_async(adam_params)
+    fwd_bwd_future, optim_future = await _enqueue_substep(0)
 
     for i in range(len(batches)):
         # Enqueue next batch before consuming current results (to stay on same clock cycle)
         if i + 1 < len(batches):
-            next_fwd_bwd_future = await training_client.forward_backward_async(
-                _prepare_send_batch(i + 1),
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
-            )
-            next_optim_future = await training_client.optim_step_async(adam_params)
+            next_fwd_bwd_future, next_optim_future = await _enqueue_substep(i + 1)
         else:
             next_fwd_bwd_future = None
             next_optim_future = None
         # Consume current results
         fwd_bwd_result = await fwd_bwd_future.result_async()
-        fwd_bwd_results.append(fwd_bwd_result)
+        if active_substeps[i]:
+            fwd_bwd_results.append(fwd_bwd_result)
+            fwd_bwd_action_tokens.append(action_tokens_per_batch[i])
         training_logprobs_D.extend(_training_logprobs_from_fwd_bwd(fwd_bwd_result))
         batch_entropies = _training_entropies_from_fwd_bwd(fwd_bwd_result)
         if batch_entropies is None:
             all_have_entropies = False
         elif all_have_entropies:
             collected_entropies.extend(batch_entropies)
-        optim_result = await optim_future.result_async()
-        optim_metrics_list.append(optim_result.metrics)
+        if optim_future is not None:
+            optim_result = await optim_future.result_async()
+            optim_metrics_list.append(optim_result.metrics)
         # Move to next iteration
-        if next_fwd_bwd_future is not None and next_optim_future is not None:
+        if next_fwd_bwd_future is not None:
             fwd_bwd_future = next_fwd_bwd_future
             optim_future = next_optim_future
 
@@ -511,7 +535,8 @@ async def train_step(
         metrics.update(
             aggregate_fwd_bwd_metrics(
                 fwd_bwd_results,
-                action_tokens_per_call=action_tokens_per_batch,
+                action_tokens_per_call=fwd_bwd_action_tokens,
+                loss_is_token_normalized=normalize_loss_by_active_tokens,
             )
         )
         metrics.update(aggregate_optim_metrics(optim_metrics_list))
@@ -704,6 +729,10 @@ class Config:
     # Maximum number of task groups kept in flight concurrently during dynamic
     # refill (0 = default to base batch size, e.g. 8 groups in flight).
     dynamic_sampling_max_inflight_groups: int = 0
+    # Maximum number of times a cancelled straggler task is re-enqueued (behind
+    # fresh tasks) before being dropped so chronically slow tasks cannot cause
+    # head-of-line semaphore starvation (0 = never rewind cancelled stragglers).
+    dynamic_sampling_max_straggler_rewinds: int = 1
     # Tolerance for errors during rollouts (container crashes, sandbox flakes, etc.).
     # None (default): the model's default strategy (MinViableGroup for
     # thinkingmachines/Inkling models, FailFast for everything else; see
@@ -1058,6 +1087,7 @@ async def do_sync_training_with_stream_minibatch(
                             enable_logging=enable_logging,
                             strategy=strategy,
                             termination=config.effective_termination(),
+                            drop_failed_trajectories=config.drop_failed_trajectories,
                         )
                     worker_metrics["time/trajectory_group_worker_loop/total"] = (
                         time.time() - t_start
@@ -1334,6 +1364,7 @@ async def do_async_training(
                     do_remove_constant_reward_groups=config.remove_constant_reward_groups,
                     strategy=strategy,
                     termination=config.effective_termination(),
+                    drop_failed_trajectories=config.drop_failed_trajectories,
                 )
             worker_metrics["time/trajectory_group_worker_loop/total"] = time.time() - t_start
             # Ingest error info (safe: same event loop thread)
@@ -1500,6 +1531,7 @@ async def do_async_training(
                         tokenizer,
                         [g.env_group_builder for g in wrapped_trajectory_groups],
                         [g.trajectory_group for g in wrapped_trajectory_groups],
+                        current_sampling_client=sampling_client,
                     )
                 iter_dir = iteration_dir(config.log_path, i_batch)
                 _maybe_export_rollout_summary_jsonl(
@@ -1517,8 +1549,9 @@ async def do_async_training(
                     ],
                     store=ml_logger.store,
                 )
-            sampling_client_step = i_batch + 1
-            sampling_client_updated_event.set()
+            if not train_step_metrics.get("optim/skipped_zero_adv"):
+                sampling_client_step = i_batch + 1
+                sampling_client_updated_event.set()
 
             # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
             if checkpoint_mgr is not None:
@@ -1595,6 +1628,8 @@ async def save_checkpoint_and_get_sampling_client(
     checkpoint_mgr: checkpoint_utils.CheckpointManager,
     i_batch: int,
     start_batch: int = 0,
+    *,
+    extra_loop_state: dict[str, Any] | None = None,
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
     """Save a checkpoint (if due) and return a fresh sampling client.
 
@@ -1611,6 +1646,9 @@ async def save_checkpoint_and_get_sampling_client(
         i_batch (int): Current training iteration index.
         start_batch (int): First iteration index of this run, used to avoid
             checkpointing on the very first step. Defaults to 0.
+        extra_loop_state (dict[str, Any] | None): Optional extra keys merged
+            into ``loop_state`` when saving a periodic checkpoint (e.g.
+            ``ds_batch_cursor`` for dynamic sampling refill).
 
     Returns:
         tuple[tinker.SamplingClient, dict[str, Any]]: A sampling client
@@ -1618,8 +1656,9 @@ async def save_checkpoint_and_get_sampling_client(
     """
     metrics: dict[str, Any] = {}
     if i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch):
+        loop_state = {"batch": i_batch, **(extra_loop_state or {})}
         path_dict = await checkpoint_mgr.save_periodic_async(
-            step=i_batch, loop_state={"batch": i_batch}
+            step=i_batch, loop_state=loop_state
         )
         return training_client.create_sampling_client(path_dict["sampler_path"]), metrics
     else:
@@ -1723,6 +1762,7 @@ async def compute_full_batch_metrics_and_get_sampling_client(
     loss_fn_config: dict[str, Any] | None = None,
     need_sampling_client: bool = True,
     start_batch: int = 0,
+    extra_loop_state: dict[str, Any] | None = None,
 ) -> tuple[tinker.SamplingClient | None, dict[str, Any]]:
     """Compute end-of-iteration metrics and return a fresh sampling client.
 
@@ -1748,14 +1788,19 @@ async def compute_full_batch_metrics_and_get_sampling_client(
 
     if not need_sampling_client and not do_compute_post_kl:
         if i_batch > start_batch and checkpoint_mgr.should_save_periodic(i_batch):
+            loop_state = {"batch": i_batch, **(extra_loop_state or {})}
             await checkpoint_mgr.save_periodic_async(
-                step=i_batch, loop_state={"batch": i_batch}
+                step=i_batch, loop_state=loop_state
             )
         return None, metrics
 
     # Get a sampling client using the new weights
     sampling_client, checkpoint_metrics = await save_checkpoint_and_get_sampling_client(
-        training_client, checkpoint_mgr, i_batch, start_batch
+        training_client,
+        checkpoint_mgr,
+        i_batch,
+        start_batch,
+        extra_loop_state=extra_loop_state,
     )
     metrics.update(checkpoint_metrics)
 
@@ -1913,6 +1958,15 @@ async def do_train_step_streaming_and_get_sampling_client(
             i_minibatch += 1
             wrapped_trajectory_groups = []
 
+        if not forward_backward_futures:
+            logger.warning(
+                "[stream_minibatch] Step %d Substep %d: 0 valid minibatches; skipping optim_step",
+                i_batch,
+                i_substep,
+            )
+            metrics["optim/skipped_zero_adv"] = 1.0
+            continue
+
         # Enqueue optim_step before awaiting results (so they land on same clock cycle)
         step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         adam_params = tinker.AdamParams(
@@ -1964,6 +2018,7 @@ async def do_train_step_streaming_and_get_sampling_client(
         aggregate_fwd_bwd_metrics(
             all_fwd_bwd_results,
             action_tokens_per_call=all_fwd_bwd_action_tokens,
+            loss_is_token_normalized=config.normalize_loss_by_active_tokens,
         )
     )
     metrics.update(aggregate_optim_metrics(all_optim_metrics))
@@ -2017,6 +2072,7 @@ async def do_train_step_and_get_sampling_client(
     need_sampling_client: bool = True,
     start_batch: int = 0,
     current_sampling_client: tinker.SamplingClient | None = None,
+    extra_loop_state: dict[str, Any] | None = None,
 ) -> tuple[tinker.SamplingClient | None, dict[str, Any]]:
     """Prepare a minibatch, run one training step, and return updated weights.
 
@@ -2088,7 +2144,11 @@ async def do_train_step_and_get_sampling_client(
 
     if not training_logprobs_D:
         # train_step skipped (empty datums or all-zero advantages): weights did not
-        # change, so keep the current sampling client and avoid safezip mismatch.
+        # change, so keep the current sampling client and avoid safezip mismatch,
+        # while still honoring periodic checkpoint boundaries (e.g. save_every=10).
+        if (i_batch + 1) > start_batch and checkpoint_mgr.should_save_periodic(i_batch + 1):
+            loop_state = {"batch": i_batch + 1, **(extra_loop_state or {})}
+            await checkpoint_mgr.save_periodic_async(step=i_batch + 1, loop_state=loop_state)
         return current_sampling_client, metrics
 
     sampling_client, full_batch_metrics = await compute_full_batch_metrics_and_get_sampling_client(
@@ -2105,6 +2165,7 @@ async def do_train_step_and_get_sampling_client(
         loss_fn_config=config.effective_loss_fn_config(),
         need_sampling_client=need_sampling_client,
         start_batch=start_batch,
+        extra_loop_state=extra_loop_state,
     )
     metrics.update(full_batch_metrics)
 
@@ -2126,6 +2187,7 @@ async def do_sync_training(
     error_counter: RolloutErrorCounter | None = None,
     strategy: RolloutStrategy | None = None,
     checkpoint_mgr: checkpoint_utils.CheckpointManager | None = None,
+    initial_ds_batch_cursor: int | None = None,
 ):
     """Implement fully synchronous on-policy training.
 
@@ -2191,20 +2253,30 @@ async def do_sync_training(
         )
 
     # Persistent builder cursor for sync dynamic sampling refill so rejected
-    # uniform/failed tasks advance cleanly through the dataset without repeating.
-    ds_batch_cursor = start_batch
+    # uniform/failed tasks advance cleanly through the dataset without repeating,
+    # and persist across checkpoint resume via loop_state["ds_batch_cursor"].
+    use_refill = config.dynamic_sampling_refill and config.remove_constant_reward_groups
+    ds_batch_cursor = (
+        initial_ds_batch_cursor if initial_ds_batch_cursor is not None else start_batch
+    )
     ds_builder_buffer: list[EnvGroupBuilder] = []
+    straggler_cancel_counts: dict[int, int] = {}
     base_groups_per_batch = (
-        len(dataset.get_batch(0)) if (dataset is not None and len(dataset) > 0) else 0
+        len(dataset.get_batch(0))
+        if (use_refill and dataset is not None and len(dataset) > 0)
+        else 0
     )
 
-    def _pull_builders(n_needed: int, step_idx: int) -> list[EnvGroupBuilder]:
+    def _refill_buffer_to(min_size: int) -> None:
         nonlocal ds_batch_cursor
         assert dataset is not None
         total_ds_batches = len(dataset)
-        while len(ds_builder_buffer) < n_needed and ds_batch_cursor < total_ds_batches:
+        while len(ds_builder_buffer) < min_size and ds_batch_cursor < total_ds_batches:
             ds_builder_buffer.extend(dataset.get_batch(ds_batch_cursor))
             ds_batch_cursor += 1
+
+    def _pull_builders(n_needed: int, step_idx: int) -> list[EnvGroupBuilder]:
+        _refill_buffer_to(n_needed)
         pulled = ds_builder_buffer[:n_needed]
         del ds_builder_buffer[:n_needed]
         for b in pulled:
@@ -2213,6 +2285,21 @@ async def do_sync_training(
         return pulled
 
     for i_batch in range(start_batch, end_batch):
+        if (
+            use_refill
+            and tape_reader is None
+            and dataset is not None
+            and not ds_builder_buffer
+            and ds_batch_cursor >= len(dataset)
+        ):
+            logger.info(
+                "Batch %d: dataset exhausted under dynamic_sampling_refill (cursor=%d/%d); stopping cleanly",
+                i_batch,
+                ds_batch_cursor,
+                len(dataset),
+            )
+            break
+
         step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         metrics: dict[str, Any] = {
             "progress/batch": i_batch,
@@ -2249,35 +2336,29 @@ async def do_sync_training(
                 group_sampling_times: list[float] = []
 
                 async def _timed_group_rollout(
-                    builder: EnvGroupBuilder, group_idx: int
-                ) -> TrajectoryGroup | None:
+                    builder: EnvGroupBuilder, group_idx: int, *, record_time: bool = True
+                ) -> tuple[TrajectoryGroup | None, float]:
                     t0 = time.perf_counter()
-                    completed = False
-                    try:
-                        res = await do_group_rollout_and_filter_constant_reward(
-                            sampling_client,
-                            builder,
-                            max_tokens=config.max_tokens,
-                            temperature=config.temperature,
-                            do_remove_constant_reward_groups=False,
-                            enable_logging=group_idx < config.num_groups_to_log,
-                            strategy=strategy,
-                            termination=config.effective_termination(),
-                            rollout_seed=(
-                                derive_seed(config.seed, i_batch, group_idx)
-                                if config.seed is not None
-                                else None
-                            ),
-                        )
-                        completed = True
-                        return res
-                    finally:
-                        if completed:
-                            group_sampling_times.append(time.perf_counter() - t0)
+                    res = await do_group_rollout_and_filter_constant_reward(
+                        sampling_client,
+                        builder,
+                        max_tokens=config.max_tokens,
+                        temperature=config.temperature,
+                        do_remove_constant_reward_groups=False,
+                        enable_logging=group_idx < config.num_groups_to_log,
+                        strategy=strategy,
+                        termination=config.effective_termination(),
+                        rollout_seed=(
+                            derive_seed(config.seed, i_batch, group_idx)
+                            if config.seed is not None
+                            else None
+                        ),
+                    )
+                    elapsed = time.perf_counter() - t0
+                    if record_time:
+                        group_sampling_times.append(elapsed)
+                    return res, elapsed
 
-                use_refill = (
-                    config.dynamic_sampling_refill and config.remove_constant_reward_groups
-                )
                 if use_refill:
                     target_groups = base_groups_per_batch
                     max_total_groups = target_groups * config.dynamic_sampling_max_groups_multiplier
@@ -2290,10 +2371,15 @@ async def do_sync_training(
 
                     all_completed: list[tuple[int, EnvGroupBuilder, TrajectoryGroup]] = []
                     accepted_entries: list[tuple[int, EnvGroupBuilder, TrajectoryGroup]] = []
-                    in_flight: dict[asyncio.Task[TrajectoryGroup | None], tuple[int, EnvGroupBuilder]] = {}
+                    in_flight: dict[
+                        asyncio.Task[tuple[TrajectoryGroup | None, float]],
+                        tuple[int, EnvGroupBuilder],
+                    ] = {}
                     total_launched = 0
                     cancelled_count = 0
-                    rewind_entries: list[tuple[int, EnvGroupBuilder]] = []
+                    dropped_stragglers = 0
+                    excess_mixed_rewinds: list[tuple[int, EnvGroupBuilder]] = []
+                    straggler_rewinds: list[tuple[int, EnvGroupBuilder]] = []
 
                     def _launch_next_group() -> bool:
                         nonlocal total_launched
@@ -2306,7 +2392,7 @@ async def do_sync_training(
                         seq_idx = total_launched
                         total_launched += 1
                         task = asyncio.create_task(
-                            _timed_group_rollout(builder, seq_idx),
+                            _timed_group_rollout(builder, seq_idx, record_time=False),
                             name=f"refill_step{i_batch}_grp{seq_idx}",
                         )
                         in_flight[task] = (seq_idx, builder)
@@ -2326,83 +2412,123 @@ async def do_sync_training(
                                 iteration=i_batch,
                                 store=ml_logger.store,
                             ):
-                                while len(in_flight) < pool_size and _launch_next_group():
-                                    pass
-
-                                while in_flight and len(accepted_entries) < target_groups:
-                                    done_tasks, _ = await asyncio.wait(
-                                        in_flight.keys(),
-                                        return_when=asyncio.FIRST_COMPLETED,
-                                    )
-                                    # Process completions in deterministic launch order
-                                    finished = sorted(
-                                        ((in_flight.pop(t), t) for t in done_tasks),
-                                        key=lambda item: item[0][0],
-                                    )
-                                    for (seq_idx, builder), task in finished:
-                                        tg = task.result()
-                                        if error_counter is not None:
-                                            error_counter.ingest(tg)
-                                        if tg is None:
-                                            continue
-                                        is_mixed = group_has_non_constant_rewards(
-                                            tg,
-                                            drop_failed_trajectories=config.drop_failed_trajectories,
-                                        )
-                                        if is_mixed and len(accepted_entries) >= target_groups:
-                                            # Excess mixed group finished in the same tick:
-                                            # rewind to dataset buffer so it runs on the next step.
-                                            rewind_entries.append((seq_idx, builder))
-                                            continue
-                                        all_completed.append((seq_idx, builder, tg))
-                                        if is_mixed:
-                                            accepted_entries.append((seq_idx, builder, tg))
-                                            pbar.update(1)
-                                    pbar.set_postfix(
-                                        done=len(all_completed),
-                                        inflight=len(in_flight),
-                                        launched=total_launched,
-                                    )
-                                    while (
-                                        len(accepted_entries) < target_groups
-                                        and len(in_flight) < pool_size
-                                        and _launch_next_group()
-                                    ):
+                                try:
+                                    while len(in_flight) < pool_size and _launch_next_group():
                                         pass
 
-                                # Cancel remaining in-flight tasks cleanly so verifiers/AgentENV
-                                # finally-blocks tear down every active sandbox, and rewind
-                                # their builders to the front of ds_builder_buffer.
-                                if in_flight:
-                                    remaining_items = sorted(
-                                        ((meta[0], meta[1], t) for t, meta in in_flight.items()),
-                                        key=lambda item: item[0],
-                                    )
-                                    cancelled_count = len(remaining_items)
-                                    for _, _, t in remaining_items:
-                                        t.cancel()
-                                    await asyncio.gather(
-                                        *(t for _, _, t in remaining_items),
-                                        return_exceptions=True,
-                                    )
-                                    for seq_idx, builder, _ in remaining_items:
-                                        rewind_entries.append((seq_idx, builder))
-                                    in_flight.clear()
+                                    while in_flight and len(accepted_entries) < target_groups:
+                                        done_tasks, _ = await asyncio.wait(
+                                            in_flight.keys(),
+                                            return_when=asyncio.FIRST_COMPLETED,
+                                        )
+                                        # Process completions in deterministic launch order
+                                        finished = sorted(
+                                            ((in_flight.pop(t), t) for t in done_tasks),
+                                            key=lambda item: item[0][0],
+                                        )
+                                        for idx_fin, ((seq_idx, builder), task) in enumerate(finished):
+                                            try:
+                                                tg, elapsed = task.result()
+                                            except BaseException:
+                                                # Retrieve any remaining sibling exceptions cleanly
+                                                for _, sibling in finished[idx_fin + 1 :]:
+                                                    if not sibling.cancelled():
+                                                        sibling.exception()
+                                                raise
+                                            # Once target_groups is already met in this tick, handle
+                                            # all excess completions symmetrically BEFORE ingesting
+                                            # errors or recording sampling times.
+                                            if len(accepted_entries) >= target_groups:
+                                                if tg is not None and group_has_non_constant_rewards(
+                                                    tg,
+                                                    drop_failed_trajectories=config.drop_failed_trajectories,
+                                                ):
+                                                    excess_mixed_rewinds.append((seq_idx, builder))
+                                                continue
+                                            if error_counter is not None:
+                                                error_counter.ingest(tg)
+                                            if tg is None:
+                                                continue
+                                            group_sampling_times.append(elapsed)
+                                            is_mixed = group_has_non_constant_rewards(
+                                                tg,
+                                                drop_failed_trajectories=config.drop_failed_trajectories,
+                                            )
+                                            all_completed.append((seq_idx, builder, tg))
+                                            if is_mixed:
+                                                accepted_entries.append((seq_idx, builder, tg))
+                                                pbar.update(1)
+                                        pbar.set_postfix(
+                                            done=len(all_completed),
+                                            inflight=len(in_flight),
+                                            launched=total_launched,
+                                        )
+                                        while (
+                                            len(accepted_entries) < target_groups
+                                            and len(in_flight) < pool_size
+                                            and _launch_next_group()
+                                        ):
+                                            pass
+
+                                    # Cancel remaining in-flight stragglers cleanly so child slot
+                                    # tasks and AgentENV sandboxes finish unwinding before training.
+                                    if in_flight:
+                                        remaining_items = sorted(
+                                            ((meta[0], meta[1], t) for t, meta in in_flight.items()),
+                                            key=lambda item: item[0],
+                                        )
+                                        cancelled_count = len(remaining_items)
+                                        for _, _, t in remaining_items:
+                                            t.cancel()
+                                        await asyncio.gather(
+                                            *(t for _, _, t in remaining_items),
+                                            return_exceptions=True,
+                                        )
+                                        for seq_idx, builder, _ in remaining_items:
+                                            b_key = id(builder)
+                                            n_cancels = straggler_cancel_counts.get(b_key, 0) + 1
+                                            straggler_cancel_counts[b_key] = n_cancels
+                                            if n_cancels <= config.dynamic_sampling_max_straggler_rewinds:
+                                                straggler_rewinds.append((seq_idx, builder))
+                                            else:
+                                                dropped_stragglers += 1
+                                                logger.warning(
+                                                    "Batch %d: dropping chronically slow straggler after %d cancellations (%s)",
+                                                    i_batch,
+                                                    n_cancels,
+                                                    builder.logging_tags(),
+                                                )
+                                        in_flight.clear()
+                                finally:
+                                    # Always cancel and await leaked tasks INSIDE logtree & trace spans
+                                    if in_flight:
+                                        leaked = list(in_flight.keys())
+                                        for t in leaked:
+                                            t.cancel()
+                                        await asyncio.gather(*leaked, return_exceptions=True)
+                                        in_flight.clear()
                     finally:
-                        if in_flight:
-                            leaked = list(in_flight.keys())
-                            for t in leaked:
-                                t.cancel()
-                            await asyncio.gather(*leaked, return_exceptions=True)
-                            in_flight.clear()
                         pbar.close()
 
-                    if rewind_entries:
-                        rewind_entries.sort(key=lambda item: item[0])
-                        ds_builder_buffer[:0] = [b for _, b in rewind_entries]
+                    # Re-enqueue stragglers BEHIND at least `pool_size` fresh tasks so slow
+                    # tasks cannot accumulate at index 0 and starve the semaphore (head-of-line
+                    # poison pill). Excess fast mixed completions go to the front.
+                    if straggler_rewinds:
+                        straggler_rewinds.sort(key=lambda item: item[0])
+                        _refill_buffer_to(pool_size)
+                        insert_pos = min(pool_size, len(ds_builder_buffer))
+                        ds_builder_buffer[insert_pos:insert_pos] = [
+                            b for _, b in straggler_rewinds
+                        ]
+                    if excess_mixed_rewinds:
+                        excess_mixed_rewinds.sort(key=lambda item: item[0])
+                        ds_builder_buffer[:0] = [b for _, b in excess_mixed_rewinds]
 
                     all_completed.sort(key=lambda item: item[0])
+                    metrics["env/all/raw_groups_launched"] = float(total_launched)
                     metrics["env/all/raw_cancelled_groups"] = float(cancelled_count)
+                    metrics["env/all/raw_dropped_stragglers"] = float(dropped_stragglers)
+                    metrics["env/all/raw_rewound_excess_groups"] = float(len(excess_mixed_rewinds))
                     metrics["env/all/raw_pool_size"] = float(pool_size)
                     successful = [(b, tg) for _, b, tg in all_completed]
                 else:
@@ -2419,13 +2545,14 @@ async def do_sync_training(
                         ):
                             # Note: do_remove_constant_reward_groups=False here because we remove
                             # constant reward groups after all rollouts are collected (below)
-                            results_P = await gather_with_progress(
+                            timed_results_P = await gather_with_progress(
                                 (
-                                    _timed_group_rollout(builder, i)
+                                    _timed_group_rollout(builder, i, record_time=True)
                                     for i, builder in enumerate(env_group_builders_P)
                                 ),
                                 desc=f"Sampling batch {i_batch}",
                             )
+                            results_P = [res for res, _ in timed_results_P]
                     # Ingest error info from results
                     if error_counter is not None:
                         for result in results_P:
@@ -2472,7 +2599,19 @@ async def do_sync_training(
                             },
                         )
 
-            if not batch_skipped:
+            extra_loop_state = {"ds_batch_cursor": ds_batch_cursor} if use_refill else None
+            step_loop_state = {"batch": i_batch + 1, **(extra_loop_state or {})}
+
+            if batch_skipped:
+                # Honor periodic/rolling checkpoint boundaries even on skipped batches.
+                if (i_batch + 1) > start_batch and checkpoint_mgr.should_save_periodic(i_batch + 1):
+                    await checkpoint_mgr.save_periodic_async(
+                        step=i_batch + 1, loop_state=step_loop_state
+                    )
+                await checkpoint_mgr.maybe_save_rolling_async(
+                    step=i_batch + 1, loop_state=step_loop_state
+                )
+            else:
                 # Always log true unfiltered rollout metrics BEFORE constant-reward filtering
                 metrics.update(
                     compute_raw_rollout_metrics(
@@ -2515,6 +2654,15 @@ async def do_sync_training(
                         "skipping train_step and optim_step (weights & Adam state preserved)"
                     )
                     metrics["optim/skipped_zero_adv"] = 1.0
+                    if (i_batch + 1) > start_batch and checkpoint_mgr.should_save_periodic(
+                        i_batch + 1
+                    ):
+                        await checkpoint_mgr.save_periodic_async(
+                            step=i_batch + 1, loop_state=step_loop_state
+                        )
+                    await checkpoint_mgr.maybe_save_rolling_async(
+                        step=i_batch + 1, loop_state=step_loop_state
+                    )
                 else:
                     # Train step
                     sampling_client, train_step_metrics = await do_train_step_and_get_sampling_client(
@@ -2529,16 +2677,17 @@ async def do_sync_training(
                         need_sampling_client=needs_sampling_client,
                         start_batch=start_batch,
                         current_sampling_client=sampling_client,
+                        extra_loop_state=extra_loop_state,
                     )
 
                     metrics.update(train_step_metrics)
-                    if dataset is not None:
+                    if dataset is not None and not train_step_metrics.get("optim/skipped_zero_adv"):
                         dataset.on_batch_complete(i_batch, env_group_builders_P, trajectory_groups_P)
 
                     # Rolling checkpoint (fire-and-forget, overlaps with next iteration)
                     if checkpoint_mgr is not None:
                         await checkpoint_mgr.maybe_save_rolling_async(
-                            step=i_batch + 1, loop_state={"batch": i_batch + 1}
+                            step=i_batch + 1, loop_state=step_loop_state
                         )
 
         metrics.update(window.get_timing_metrics())
@@ -2611,14 +2760,33 @@ async def main(
         raise ConfigurationError(
             f"dynamic_sampling_max_inflight_groups must be >= 0, got {config.dynamic_sampling_max_inflight_groups!r}"
         )
-    if config.dynamic_sampling_refill and not config.remove_constant_reward_groups:
+    if config.dynamic_sampling_max_straggler_rewinds < 0:
         raise ConfigurationError(
-            "dynamic_sampling_refill=True requires remove_constant_reward_groups=True"
+            f"dynamic_sampling_max_straggler_rewinds must be >= 0, got {config.dynamic_sampling_max_straggler_rewinds!r}"
         )
+    if config.dynamic_sampling_refill:
+        if not config.remove_constant_reward_groups:
+            raise ConfigurationError(
+                "dynamic_sampling_refill=True requires remove_constant_reward_groups=True"
+            )
+        if config.stream_minibatch_config is not None:
+            raise ConfigurationError(
+                "dynamic_sampling_refill=True is incompatible with stream_minibatch_config"
+            )
+        if config.async_config is not None:
+            raise ConfigurationError(
+                "dynamic_sampling_refill=True is incompatible with async_config"
+            )
     if config.lr_warmup_steps < 0:
         raise ConfigurationError(f"lr_warmup_steps must be >= 0, got {config.lr_warmup_steps!r}")
-    if config.turn_discount <= 0.0:
-        raise ConfigurationError(f"turn_discount must be > 0, got {config.turn_discount!r}")
+    if (
+        not math.isfinite(config.turn_discount)
+        or config.turn_discount <= 0.0
+        or config.turn_discount > 1.0
+    ):
+        raise ConfigurationError(
+            f"turn_discount must be finite and in (0, 1], got {config.turn_discount!r}"
+        )
     if config.adv_norm not in ("none", "group", "batch"):
         raise ConfigurationError(
             f"adv_norm must be one of 'none', 'group', 'batch', got {config.adv_norm!r}"
@@ -2648,6 +2816,11 @@ async def main(
             raise ConfigurationError("deterministic=True is incompatible with stream_minibatch_config")
         if config.async_config is not None:
             raise ConfigurationError("deterministic=True is incompatible with async_config")
+        if config.dynamic_sampling_refill:
+            raise ConfigurationError(
+                "deterministic=True is incompatible with dynamic_sampling_refill "
+                "(wall-clock FIRST_COMPLETED pool completion order is non-deterministic)"
+            )
     if config.seed is not None:
         seed_everything(config.seed)
 
@@ -2688,6 +2861,7 @@ async def main(
                 "dynamic_sampling_refill": config.dynamic_sampling_refill,
                 "dynamic_sampling_max_groups_multiplier": config.dynamic_sampling_max_groups_multiplier,
                 "dynamic_sampling_max_inflight_groups": config.dynamic_sampling_max_inflight_groups,
+                "dynamic_sampling_max_straggler_rewinds": config.dynamic_sampling_max_straggler_rewinds,
                 "drop_failed_trajectories": config.drop_failed_trajectories,
                 "turn_discount": config.turn_discount,
                 "adv_norm": config.adv_norm,
@@ -2729,8 +2903,10 @@ async def main(
     resume_info = checkpoint_utils.get_last_checkpoint(config.log_path)
     if resume_info:
         start_batch = resume_info.batch
+        initial_ds_batch_cursor = resume_info.get("ds_batch_cursor", start_batch)
     else:
         start_batch = 0
+        initial_ds_batch_cursor = 0
 
     service_client = tinker.ServiceClient(
         base_url=config.base_url,
@@ -2855,6 +3031,9 @@ async def main(
         training_func = do_sync_training_with_stream_minibatch
     else:
         training_func = do_sync_training
+    extra_train_kwargs: dict[str, Any] = {}
+    if training_func is do_sync_training:
+        extra_train_kwargs["initial_ds_batch_cursor"] = initial_ds_batch_cursor
     await training_func(
         start_batch=start_batch,
         end_batch=end_batch,
@@ -2869,6 +3048,7 @@ async def main(
         error_counter=error_counter,
         strategy=strategy,
         checkpoint_mgr=checkpoint_mgr,
+        **extra_train_kwargs,
     )
 
     # Save final checkpoint

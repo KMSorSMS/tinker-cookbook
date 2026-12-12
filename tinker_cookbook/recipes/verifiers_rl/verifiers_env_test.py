@@ -371,7 +371,7 @@ class TestNonTrainableBranches:
         [transition] = group.trajectories_G[0].transitions
         assert transition.ac.tokens == [2]
 
-    def test_only_rejected_attempts_is_rejected(self) -> None:
+    def test_only_rejected_attempts_is_marked_rollout_failed(self) -> None:
         from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
             convert_episodes_to_trajectory_group,
         )
@@ -383,5 +383,6 @@ class TestNonTrainableBranches:
             ]
         )
         assert [getattr(b, "trainable", None) for b in episode.traces[0].branches] == [False]
-        with pytest.raises(ValueError, match="compaction"):
-            convert_episodes_to_trajectory_group([episode])
+        group = convert_episodes_to_trajectory_group([episode])
+        assert group.metrics_G[0]["rollout_failed"] == 1.0
+        assert group.trajectories_G[0].transitions[0].ac.tokens == []
