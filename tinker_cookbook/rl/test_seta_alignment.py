@@ -1,0 +1,356 @@
+"""Unit tests for SETA paper alignment controls (C1/C2/C3).
+
+Covers:
+1. ``drop_failed_trajectories``: excludes ``rollout_failed > 0`` trajectories from
+   group reward centering, uniform-group filtering, and datum assembly.
+2. ``turn_discount``: applies geometric backward decay ``gamma ** (T - 1 - i)``
+   across multi-turn trajectories while keeping final turn at weight 1.0.
+3. ``adv_norm``: ``"none"``, ``"group"``, and ``"batch"`` (token-weighted
+   standardization across active tokens, eliminating negative-token length bias
+   and preserving zero gradient on uniform batches).
+4. ``normalize_loss_by_active_tokens``: scales advantages sent to
+   ``forward_backward_async`` by ``1 / active_tokens`` per substep without
+   mutating ``data_D`` diagnostics.
+5. ``lr_warmup_steps``: linear warmup ramp via ``effective_learning_rate``.
+6. Default flag values preserve 100% backwards-compatible legacy behavior.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import types
+from typing import Any
+
+import pytest
+import tinker
+import torch
+from tinker import TensorData
+
+from tinker_cookbook.completers import TokensWithLogprobs
+from tinker_cookbook.recipes.verifiers_rl.trace_annotations import _group_advantages
+from tinker_cookbook.rl.data_processing import (
+    assemble_training_data,
+    compute_advantages,
+    normalize_datum_advantages,
+    remove_constant_reward_groups,
+    remove_constant_reward_groups_with_builders,
+    scale_datum_advantages,
+    trajectory_to_data,
+)
+from tinker_cookbook.rl.train import (
+    effective_learning_rate,
+    train_step,
+)
+from tinker_cookbook.rl.types import (
+    EnvGroupBuilder,
+    Trajectory,
+    TrajectoryGroup,
+    Transition,
+)
+
+
+def _make_prefix_traj(
+    action_turns: list[list[int]],
+    *,
+    prompt: list[int] | None = None,
+    obs_between: list[int] | None = None,
+) -> Trajectory:
+    """Build a multi-turn trajectory with strictly growing prefix observations."""
+    seq = list(prompt or [100, 101])
+    between = list(obs_between or [200])
+    transitions: list[Transition] = []
+    for idx, ac_toks in enumerate(action_turns):
+        if idx > 0:
+            seq = seq + between
+        transitions.append(
+            Transition(
+                ob=tinker.ModelInput.from_ints(list(seq)),
+                ac=TokensWithLogprobs(
+                    tokens=list(ac_toks), maybe_logprobs=[-0.5] * len(ac_toks)
+                ),
+                reward=0.0,
+                episode_done=(idx == len(action_turns) - 1),
+            )
+        )
+        seq = seq + list(ac_toks)
+    return Trajectory(transitions=transitions, final_ob=tinker.ModelInput.from_ints(seq))
+
+
+def _make_failed_traj() -> Trajectory:
+    return Trajectory(
+        transitions=[
+            Transition(
+                ob=tinker.ModelInput.empty(),
+                ac=TokensWithLogprobs(tokens=[], maybe_logprobs=[]),
+                reward=0.0,
+                episode_done=True,
+            )
+        ],
+        final_ob=tinker.ModelInput.empty(),
+    )
+
+
+class _DummyBuilder(EnvGroupBuilder):
+    def __init__(self, tag: str):
+        self.tag = tag
+
+    async def make_envs(self):  # type: ignore[override]
+        return []
+
+    def logging_tags(self) -> list[str]:
+        return [self.tag]
+
+
+class TestDropFailedTrajectories:
+    def test_excludes_failed_from_centering_and_assembly(self) -> None:
+        # 2 valid trajectories (rewards 1.0, 0.0) + 2 failed trajectories (reward 0.0)
+        # Legacy centering sees mean=0.25 -> adv=[+0.75, -0.25, -0.25, -0.25].
+        # With drop_failed_trajectories=True, mean=0.5 -> adv=[+0.5, -0.5, 0.0, 0.0],
+        # and only the 2 valid trajectories emit datums.
+        tg = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[10, 11]]),
+                _make_prefix_traj([[20, 21]]),
+                _make_failed_traj(),
+                _make_failed_traj(),
+            ],
+            final_rewards_G=[1.0, 0.0, 0.0, 0.0],
+            metrics_G=[{}, {}, {"rollout_failed": 1.0}, {"rollout_failed": 1.0}],
+        )
+
+        legacy_adv = compute_advantages([tg])[0]
+        assert torch.allclose(legacy_adv, torch.tensor([0.75, -0.25, -0.25, -0.25]))
+
+        clean_adv = compute_advantages([tg], drop_failed_trajectories=True)[0]
+        assert torch.allclose(clean_adv, torch.tensor([0.5, -0.5, 0.0, 0.0]))
+
+        data_D, meta_D = assemble_training_data(
+            [tg], [clean_adv], drop_failed_trajectories=True
+        )
+        assert len(data_D) == 2
+        assert [m["traj_idx"] for m in meta_D] == [0, 1]
+
+        # Trace annotation helper matches
+        ann_adv = _group_advantages(
+            tg.get_total_rewards(), tg.metrics_G, drop_failed_trajectories=True
+        )
+        assert ann_adv == pytest.approx([0.5, -0.5, 0.0, 0.0])
+
+    def test_filters_group_uniform_among_valid_trajectories(self) -> None:
+        # Group A: 2 valid trajectories BOTH with reward=1.0, plus 1 failed (reward=0.0).
+        # Legacy sees [1, 1, 0] -> NOT uniform!
+        # With drop_failed_trajectories=True, valid rewards are [1, 1] -> uniform -> filtered!
+        group_a = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[10]]),
+                _make_prefix_traj([[11]]),
+                _make_failed_traj(),
+            ],
+            final_rewards_G=[1.0, 1.0, 0.0],
+            metrics_G=[{}, {}, {"rollout_failed": 1.0}],
+        )
+        # Group B: genuinely mixed valid trajectories [1.0, 0.0] + 1 failed
+        group_b = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[20]]),
+                _make_prefix_traj([[21]]),
+                _make_failed_traj(),
+            ],
+            final_rewards_G=[1.0, 0.0, 0.0],
+            metrics_G=[{}, {}, {"rollout_failed": 1.0}],
+        )
+        # Group C: only 1 valid trajectory -> cannot form contrast -> filtered!
+        group_c = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[30]]), _make_failed_traj()],
+            final_rewards_G=[1.0, 0.0],
+            metrics_G=[{}, {"rollout_failed": 1.0}],
+        )
+
+        # Legacy keeps A, B, C (since each has 1.0 and 0.0 in raw rewards)
+        assert len(remove_constant_reward_groups([group_a, group_b, group_c])) == 3
+
+        builders = [_DummyBuilder("a"), _DummyBuilder("b"), _DummyBuilder("c")]
+        kept_b, kept_g = remove_constant_reward_groups_with_builders(
+            builders, [group_a, group_b, group_c], drop_failed_trajectories=True
+        )
+        assert [b.tag for b in kept_b] == ["b"]
+        assert kept_g == [group_b]
+
+        # Single valid trajectory group gets all-zero advantages
+        adv_c = compute_advantages([group_c], drop_failed_trajectories=True)[0]
+        assert torch.allclose(adv_c, torch.tensor([0.0, 0.0]))
+
+
+class TestTurnDiscount:
+    def test_geometric_backward_discount(self) -> None:
+        # 3 turns: action tokens at turn 0 (2 toks), turn 1 (1 tok), turn 2 (3 toks)
+        traj = _make_prefix_traj([[10, 11], [20], [30, 31, 32]])
+        datums = trajectory_to_data(traj, traj_advantage=2.0, turn_discount=0.9)
+        assert len(datums) == 1
+        d = datums[0]
+        mask = d.loss_fn_inputs["mask"].to_torch() > 0
+        adv = d.loss_fn_inputs["advantages"].to_torch()
+        active_adv = adv[mask].tolist()
+        expected = [
+            2.0 * (0.9**2),
+            2.0 * (0.9**2),
+            2.0 * (0.9**1),
+            2.0 * 1.0,
+            2.0 * 1.0,
+            2.0 * 1.0,
+        ]
+        assert active_adv == pytest.approx(expected, rel=1e-6)
+        # Masked (observation) tokens stay 0.0
+        assert torch.all(adv[~mask] == 0.0)
+
+    def test_default_turn_discount_is_one(self) -> None:
+        traj = _make_prefix_traj([[10, 11], [20]])
+        d_default = trajectory_to_data(traj, traj_advantage=1.5)[0]
+        d_one = trajectory_to_data(traj, traj_advantage=1.5, turn_discount=1.0)[0]
+        assert torch.equal(
+            d_default.loss_fn_inputs["advantages"].to_torch(),
+            d_one.loss_fn_inputs["advantages"].to_torch(),
+        )
+
+
+class TestBatchAdvantageNormalization:
+    def test_eliminates_length_asymmetry_bias(self) -> None:
+        # Correct trajectory is short (2 tokens, adv=+0.5),
+        # Wrong trajectory is 4x longer (8 tokens, adv=-0.5).
+        # Raw token-weighted mean is (2*0.5 + 8*-0.5)/10 = -0.3 (strong negative bias!).
+        # Batch normalization restores exact token-weighted mean=0.0, std=1.0.
+        tg = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[10, 11]]),
+                _make_prefix_traj([[20, 21, 22, 23, 24, 25, 26, 27]]),
+            ],
+            final_rewards_G=[1.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        adv_P = compute_advantages([tg], adv_norm="batch")
+        data_D, _ = assemble_training_data([tg], adv_P)
+        norm_D = normalize_datum_advantages(data_D, mode="batch")
+
+        all_active = torch.cat(
+            [
+                d.loss_fn_inputs["advantages"].to_torch()[
+                    d.loss_fn_inputs["mask"].to_torch() > 0
+                ]
+                for d in norm_D
+            ]
+        )
+        assert all_active.mean().item() == pytest.approx(0.0, abs=1e-6)
+        assert all_active.std(unbiased=False).item() == pytest.approx(1.0, abs=1e-5)
+        # Masked observation tokens remain strictly 0.0
+        for d in norm_D:
+            m = d.loss_fn_inputs["mask"].to_torch() > 0
+            assert torch.all(d.loss_fn_inputs["advantages"].to_torch()[~m] == 0.0)
+
+    def test_uniform_batch_preserves_zero_gradient(self) -> None:
+        tg = TrajectoryGroup(
+            trajectories_G=[_make_prefix_traj([[10, 11]]), _make_prefix_traj([[20, 21]])],
+            final_rewards_G=[1.0, 1.0],
+            metrics_G=[{}, {}],
+        )
+        adv_P = compute_advantages([tg], adv_norm="batch")
+        data_D, _ = assemble_training_data([tg], adv_P)
+        norm_D = normalize_datum_advantages(data_D, mode="batch")
+        for d in norm_D:
+            assert torch.all(d.loss_fn_inputs["advantages"].to_torch() == 0.0)
+
+
+class TestTokenMeanLossNormalization:
+    def test_train_step_scales_sent_advantages_without_mutating_data_D(self) -> None:
+        tg = TrajectoryGroup(
+            trajectories_G=[
+                _make_prefix_traj([[10, 11]]),  # 2 active tokens
+                _make_prefix_traj([[20, 21, 22, 23]]),  # 4 active tokens -> total 6
+            ],
+            final_rewards_G=[1.0, 0.0],
+            metrics_G=[{}, {}],
+        )
+        adv_P = compute_advantages([tg])
+        data_D, _ = assemble_training_data([tg], adv_P)
+        orig_advs = [d.loss_fn_inputs["advantages"].to_torch().clone() for d in data_D]
+
+        captured_sent: list[list[tinker.Datum]] = []
+        captured_lr: list[float] = []
+
+        class _FakeFuture:
+            def __init__(self, value: Any):
+                self._value = value
+
+            async def result_async(self) -> Any:
+                return self._value
+
+        class _FakeTrainingClient:
+            async def forward_backward_async(
+                self, data: list[tinker.Datum], loss_fn: str, loss_fn_config: Any = None
+            ) -> _FakeFuture:
+                del loss_fn, loss_fn_config
+                captured_sent.append(data)
+                outputs = [
+                    {
+                        "logprobs": TensorData.from_torch(
+                            d.loss_fn_inputs["logprobs"].to_torch().clone()
+                        )
+                    }
+                    for d in data
+                ]
+                return _FakeFuture(
+                    types.SimpleNamespace(loss_fn_outputs=outputs, metrics={"loss:sum": 0.0})
+                )
+
+            async def optim_step_async(self, adam_params: tinker.AdamParams) -> _FakeFuture:
+                captured_lr.append(adam_params.learning_rate)
+                return _FakeFuture(types.SimpleNamespace(metrics={"grad_norm": 0.5}))
+
+        asyncio.run(
+            train_step(
+                data_D=data_D,
+                training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                learning_rate=1.7e-5,
+                num_substeps=1,
+                loss_fn="ppo",
+                normalize_loss_by_active_tokens=True,
+            )
+        )
+
+        # Original data_D is untouched
+        for orig, d in zip(orig_advs, data_D):
+            assert torch.equal(orig, d.loss_fn_inputs["advantages"].to_torch())
+
+        # Forward-backward received advantages divided by 6 (total active tokens)
+        assert len(captured_sent) == 1
+        for orig, sent in zip(orig_advs, captured_sent[0]):
+            assert torch.allclose(sent.loss_fn_inputs["advantages"].to_torch(), orig / 6.0)
+        assert captured_lr == [pytest.approx(1.7e-5)]
+
+    def test_scale_datum_advantages_helper(self) -> None:
+        traj = _make_prefix_traj([[10, 11]])
+        data_D = trajectory_to_data(traj, 4.0)
+        scaled = scale_datum_advantages(data_D, 0.25)
+        assert torch.allclose(
+            scaled[0].loss_fn_inputs["advantages"].to_torch(),
+            data_D[0].loss_fn_inputs["advantages"].to_torch() * 0.25,
+        )
+        # Original unaffected
+        mask = data_D[0].loss_fn_inputs["mask"].to_torch() > 0
+        assert torch.allclose(
+            data_D[0].loss_fn_inputs["advantages"].to_torch()[mask],
+            torch.tensor([4.0, 4.0]),
+        )
+
+
+class TestLrWarmup:
+    def test_effective_learning_rate_ramp(self) -> None:
+        base = 1.7e-5
+        assert effective_learning_rate(base, step=0, warmup_steps=0) == base
+        assert effective_learning_rate(base, step=0, warmup_steps=3) == pytest.approx(base / 3.0)
+        assert effective_learning_rate(base, step=1, warmup_steps=3) == pytest.approx(
+            2.0 * base / 3.0
+        )
+        assert effective_learning_rate(base, step=2, warmup_steps=3) == pytest.approx(base)
+        assert effective_learning_rate(base, step=10, warmup_steps=3) == pytest.approx(base)
+        assert math.isfinite(effective_learning_rate(base, step=0, warmup_steps=3))

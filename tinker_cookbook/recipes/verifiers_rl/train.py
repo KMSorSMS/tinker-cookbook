@@ -29,6 +29,7 @@ from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
     set_vf_env,
 )
 from tinker_cookbook.rl import rollouts, train
+from tinker_cookbook.rl.data_processing import AdvNormMode
 from tinker_cookbook.rl.rollout_limits import TerminationRewardPolicy
 from tinker_cookbook.rl.rollout_strategy import RolloutStrategy
 from tinker_cookbook.rl.types import EnvGroupBuilder, TrajectoryGroup
@@ -58,6 +59,7 @@ class CLIConfig:
     groups_per_batch: int = 32
     num_substeps: int = 1
     learning_rate: float = 1e-5
+    lr_warmup_steps: int = 0
     grad_clip_norm: float = 0.0
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
@@ -66,6 +68,10 @@ class CLIConfig:
     loss_fn: LossFnType = "importance_sampling"
     loss_fn_config: str | None = None  # optional JSON dict or @/path/to/file.json forwarded to train.Config.loss_fn_config
     remove_constant_reward_groups: bool = False
+    drop_failed_trajectories: bool = False
+    turn_discount: float = 1.0
+    adv_norm: AdvNormMode = "none"
+    normalize_loss_by_active_tokens: bool = False
     compute_post_kl: bool = False
     load_checkpoint_path: str | None = None
     max_tokens: int = 512
@@ -142,6 +148,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
 
     config = train.Config(
         learning_rate=cli_config.learning_rate,
+        lr_warmup_steps=cli_config.lr_warmup_steps,
         grad_clip_norm=cli_config.grad_clip_norm,
         adam_beta1=cli_config.adam_beta1,
         adam_beta2=cli_config.adam_beta2,
@@ -158,6 +165,10 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         loss_fn=cli_config.loss_fn,
         loss_fn_config=loss_fn_config,
         remove_constant_reward_groups=cli_config.remove_constant_reward_groups,
+        drop_failed_trajectories=cli_config.drop_failed_trajectories,
+        turn_discount=cli_config.turn_discount,
+        adv_norm=cli_config.adv_norm,
+        normalize_loss_by_active_tokens=cli_config.normalize_loss_by_active_tokens,
         compute_post_kl=cli_config.compute_post_kl,
         load_checkpoint_path=cli_config.load_checkpoint_path,
         kl_penalty_coef=cli_config.kl_penalty_coef,
@@ -206,7 +217,9 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     rollout_semaphore = asyncio.Semaphore(cli_config.max_concurrent_rollouts)
     trace_dir = Path(log_path)
     write_lock = asyncio.Lock()
-    annotation_tracker = BatchAnnotationTracker(trace_dir)
+    annotation_tracker = BatchAnnotationTracker(
+        trace_dir, drop_failed_trajectories=cli_config.drop_failed_trajectories
+    )
     set_batch_annotation_tracker(annotation_tracker)
 
     async def verifiers_do_group_rollout(

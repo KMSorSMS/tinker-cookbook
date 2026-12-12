@@ -164,9 +164,21 @@ def append_step_annotations(
     return written
 
 
-def _group_advantages(rewards: Sequence[float]) -> list[float]:
+def _group_advantages(
+    rewards: Sequence[float],
+    metrics_G: Sequence[dict[str, Any]] | None = None,
+    *,
+    drop_failed_trajectories: bool = False,
+) -> list[float]:
     if not rewards:
         return []
+    if drop_failed_trajectories and metrics_G is not None:
+        valid_mask = [not (bool(m) and float(m.get("rollout_failed", 0.0)) > 0.0) for m in metrics_G]
+        valid_rewards = [float(r) for r, ok in zip(rewards, valid_mask) if ok]
+        if len(valid_rewards) < 2:
+            return [0.0] * len(rewards)
+        mean = sum(valid_rewards) / len(valid_rewards)
+        return [float(r) - mean if ok else 0.0 for r, ok in zip(rewards, valid_mask)]
     mean = sum(rewards) / len(rewards)
     return [float(r) - mean for r in rewards]
 
@@ -179,9 +191,16 @@ class BatchAnnotationTracker:
     batches interrupted by Ctrl-C never pollute the dashboard's ``STEP`` view.
     """
 
-    def __init__(self, run_dir: Path, *, producer: str = DEFAULT_PRODUCER) -> None:
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        producer: str = DEFAULT_PRODUCER,
+        drop_failed_trajectories: bool = False,
+    ) -> None:
         self.run_dir = Path(run_dir)
         self.producer = producer
+        self.drop_failed_trajectories = drop_failed_trajectories
         self._lock = threading.Lock()
         # step -> {id(traj_group): list[surviving_episodes]}
         self._pending: dict[int, dict[int, list[vf.Episode]]] = {}
@@ -214,7 +233,11 @@ class BatchAnnotationTracker:
             if not episodes:
                 continue
             rewards = tg.get_total_rewards()
-            advantages = _group_advantages(rewards)
+            advantages = _group_advantages(
+                rewards,
+                tg.metrics_G,
+                drop_failed_trajectories=self.drop_failed_trajectories,
+            )
             for ep, adv in zip(episodes, advantages):
                 for trace in ep.traces:
                     if trace.id:

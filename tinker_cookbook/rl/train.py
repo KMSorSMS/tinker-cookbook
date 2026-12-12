@@ -33,10 +33,13 @@ from tinker_cookbook.display import colorize_example
 from tinker_cookbook.eval.evaluators import SamplingClientEvaluator, SamplingClientEvaluatorBuilder
 from tinker_cookbook.exceptions import ConfigurationError
 from tinker_cookbook.rl.data_processing import (
+    AdvNormMode,
     assemble_training_data,
     compute_advantages,
+    normalize_datum_advantages,
     remove_constant_reward_groups,  # noqa: F401
     remove_constant_reward_groups_with_builders,
+    scale_datum_advantages,
 )
 from tinker_cookbook.rl.metric_util import RLTestSetEvaluator, compute_trajectory_metrics
 from tinker_cookbook.rl.metrics import (
@@ -358,6 +361,19 @@ def _compute_substep0_tim_metrics(
     return out
 
 
+def effective_learning_rate(base_lr: float, step: int, warmup_steps: int = 0) -> float:
+    """Compute step learning rate with optional linear warmup.
+
+    When ``warmup_steps <= 0``, returns ``base_lr`` unchanged.
+    When ``warmup_steps > 0``, ramps linearly across ``step = 0 .. warmup_steps - 1``
+    as ``base_lr * min(1.0, (step + 1) / warmup_steps)`` so step 0 starts at
+    ``base_lr / warmup_steps`` rather than wasting a full rollout batch at LR=0.
+    """
+    if warmup_steps <= 0:
+        return base_lr
+    return base_lr * min(1.0, float(step + 1) / float(warmup_steps))
+
+
 async def train_step(
     data_D: list[tinker.Datum],
     training_client: tinker.TrainingClient,
@@ -372,6 +388,7 @@ async def train_step(
     weight_decay: float = 0.0,
     metrics: dict[str, Any] | None = None,
     *,
+    normalize_loss_by_active_tokens: bool = False,
     training_entropies_out: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     """Train the model on collected trajectories.
@@ -430,9 +447,15 @@ async def train_step(
     action_tokens_per_batch: list[int] = [_count_action_tokens(b) for b in batches]
     optim_metrics_list: list[dict[str, float] | None] = []
 
+    def _prepare_send_batch(batch_idx: int) -> list[tinker.Datum]:
+        batch = batches[batch_idx]
+        if normalize_loss_by_active_tokens and action_tokens_per_batch[batch_idx] > 0:
+            batch = scale_datum_advantages(batch, 1.0 / action_tokens_per_batch[batch_idx])
+        return [_remove_mask(d) for d in batch]
+
     # Enqueue first batch
     fwd_bwd_future = await training_client.forward_backward_async(
-        [_remove_mask(d) for d in batches[0]], loss_fn=loss_fn, loss_fn_config=loss_fn_config
+        _prepare_send_batch(0), loss_fn=loss_fn, loss_fn_config=loss_fn_config
     )
     optim_future = await training_client.optim_step_async(adam_params)
 
@@ -440,7 +463,7 @@ async def train_step(
         # Enqueue next batch before consuming current results (to stay on same clock cycle)
         if i + 1 < len(batches):
             next_fwd_bwd_future = await training_client.forward_backward_async(
-                [_remove_mask(d) for d in batches[i + 1]],
+                _prepare_send_batch(i + 1),
                 loss_fn=loss_fn,
                 loss_fn_config=loss_fn_config,
             )
@@ -618,6 +641,21 @@ class Config:
     adam_beta2: float = 0.95
     adam_eps: float = 1e-8
     weight_decay: float = 0.0
+    # Optional linear LR warmup steps (0 = constant learning_rate from step 0).
+    lr_warmup_steps: int = 0
+    # Advantage & loss-scale controls (opt-in; defaults preserve legacy behavior).
+    # - drop_failed_trajectories: exclude rollout_failed > 0 trajectories from
+    #   reward centering, uniform-group filtering, and datum assembly.
+    # - turn_discount: per-turn geometric discount (e.g. 0.9) backwards from final turn.
+    # - adv_norm: "none" (group mean-centering only), "group" (group z-score), or
+    #   "batch" (AReaL-style token-weighted batch z-score across active tokens).
+    # - normalize_loss_by_active_tokens: scale advantages sent to forward_backward by
+    #   1 / active_tokens so server-side sum losses become exact token-mean losses
+    #   (bringing grad_norm to O(1) so grad_clip_norm matches token-mean PPO).
+    drop_failed_trajectories: bool = False
+    turn_discount: float = 1.0
+    adv_norm: AdvNormMode = "none"
+    normalize_loss_by_active_tokens: bool = False
     # LoRA rank for the training adapter.
     lora_rank: int = 32
 
@@ -941,9 +979,10 @@ async def do_sync_training_with_stream_minibatch(
     )
 
     for i_batch in range(start_batch, end_batch):
+        step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         metrics: dict[str, Any] = {
             "progress/batch": i_batch,
-            "optim/lr": config.learning_rate,
+            "optim/lr": step_lr,
             "progress/done_frac": (i_batch + 1) / num_batches,
         }
 
@@ -1336,9 +1375,10 @@ async def do_async_training(
                     return False
                 return True
 
+            step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
             metrics: dict[str, Any] = {
                 "training_client/step": i_batch,
-                "optim/lr": config.learning_rate,
+                "optim/lr": step_lr,
                 "progress/done_frac": (i_batch + 1) / num_batches,
             }
 
@@ -1567,6 +1607,10 @@ async def prepare_minibatch(
     kl_penalty_coef: float,
     kl_discount_factor: float,
     monitor_kl_base: bool = False,
+    *,
+    drop_failed_trajectories: bool = False,
+    turn_discount: float = 1.0,
+    adv_norm: AdvNormMode = "none",
 ) -> tuple[list[tinker.Datum], dict[str, Any]]:
     """Convert trajectory groups into training data with computed advantages.
 
@@ -1603,8 +1647,19 @@ async def prepare_minibatch(
 
     # Assemble training data
     async with trace.scope_span("assemble_training_data"):
-        advantages_P = compute_advantages(trajectory_groups_P)
-        data_D, _metadata_D = assemble_training_data(trajectory_groups_P, advantages_P)
+        advantages_P = compute_advantages(
+            trajectory_groups_P,
+            drop_failed_trajectories=drop_failed_trajectories,
+            adv_norm=adv_norm,
+        )
+        data_D, _metadata_D = assemble_training_data(
+            trajectory_groups_P,
+            advantages_P,
+            drop_failed_trajectories=drop_failed_trajectories,
+            turn_discount=turn_discount,
+        )
+        if adv_norm == "batch":
+            data_D = normalize_datum_advantages(data_D, mode=adv_norm)
 
     # Incorporate KL penalty (or monitor-only KL vs base when kl_penalty_coef == 0)
     if (kl_penalty_coef > 0 or monitor_kl_base) and kl_reference_client is not None:
@@ -1791,6 +1846,9 @@ async def do_train_step_streaming_and_get_sampling_client(
                 monitor_kl_base=(
                     config.kl_base_monitor_every > 0 and i_batch % config.kl_base_monitor_every == 0
                 ),
+                drop_failed_trajectories=config.drop_failed_trajectories,
+                turn_discount=config.turn_discount,
+                adv_norm=config.adv_norm,
             )
             mb_action_tokens = _count_action_tokens(data_D)
             kl_base_mb = {
@@ -1802,12 +1860,20 @@ async def do_train_step_streaming_and_get_sampling_client(
                 kl_base_weighted_entries.append((kl_base_mb, mb_action_tokens))
 
             # Enqueue forward-backward (we'll await results after all minibatches are enqueued)
+            send_data = (
+                scale_datum_advantages(
+                    data_D,
+                    1.0 / (mb_action_tokens * config.stream_minibatch_config.num_minibatches),
+                )
+                if config.normalize_loss_by_active_tokens and mb_action_tokens > 0
+                else data_D
+            )
             async with trace.scope_span(
                 f"train/fwd_bwd_substep_{i_substep}_mb_{i_minibatch}_enqueue"
             ):
                 forward_backward_futures.append(
                     await training_client.forward_backward_async(
-                        [_remove_mask(d) for d in data_D],
+                        [_remove_mask(d) for d in send_data],
                         loss_fn=config.loss_fn,
                         loss_fn_config=config.effective_loss_fn_config(),
                     )
@@ -1819,8 +1885,9 @@ async def do_train_step_streaming_and_get_sampling_client(
             wrapped_trajectory_groups = []
 
         # Enqueue optim_step before awaiting results (so they land on same clock cycle)
+        step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         adam_params = tinker.AdamParams(
-            learning_rate=config.learning_rate,
+            learning_rate=step_lr,
             beta1=config.adam_beta1,
             beta2=config.adam_beta2,
             eps=config.adam_eps,
@@ -1958,6 +2025,9 @@ async def do_train_step_and_get_sampling_client(
         monitor_kl_base=(
             config.kl_base_monitor_every > 0 and i_batch % config.kl_base_monitor_every == 0
         ),
+        drop_failed_trajectories=config.drop_failed_trajectories,
+        turn_discount=config.turn_discount,
+        adv_norm=config.adv_norm,
     )
     metrics.update(prepare_minibatch_metrics)
     metrics.update(compute_batch_token_metrics(data_D))
@@ -1967,11 +2037,12 @@ async def do_train_step_and_get_sampling_client(
             "env/all/by_group/unique_response_frac"
         ]
 
+    step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
     training_entropies_D: list[torch.Tensor] = []
     training_logprobs_D = await train_step(
         data_D=data_D,
         training_client=training_client,
-        learning_rate=config.learning_rate,
+        learning_rate=step_lr,
         num_substeps=config.num_substeps,
         loss_fn=config.loss_fn,
         loss_fn_config=config.effective_loss_fn_config(),
@@ -1981,6 +2052,7 @@ async def do_train_step_and_get_sampling_client(
         adam_eps=config.adam_eps,
         weight_decay=config.weight_decay,
         metrics=metrics,
+        normalize_loss_by_active_tokens=config.normalize_loss_by_active_tokens,
         training_entropies_out=training_entropies_D,
     )
 
@@ -2084,9 +2156,10 @@ async def do_sync_training(
         )
 
     for i_batch in range(start_batch, end_batch):
+        step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
         metrics: dict[str, Any] = {
             "progress/batch": i_batch,
-            "optim/lr": config.learning_rate,
+            "optim/lr": step_lr,
             "progress/done_frac": (i_batch + 1) / num_batches,
         }
 
@@ -2229,7 +2302,9 @@ async def do_sync_training(
                 if config.remove_constant_reward_groups:
                     env_group_builders_P, trajectory_groups_P = (
                         remove_constant_reward_groups_with_builders(
-                            env_group_builders_P, trajectory_groups_P
+                            env_group_builders_P,
+                            trajectory_groups_P,
+                            drop_failed_trajectories=config.drop_failed_trajectories,
                         )
                     )
 
@@ -2319,6 +2394,14 @@ async def main(
         asyncio.run(main(config=config))
     """
 
+    if config.lr_warmup_steps < 0:
+        raise ConfigurationError(f"lr_warmup_steps must be >= 0, got {config.lr_warmup_steps!r}")
+    if config.turn_discount <= 0.0:
+        raise ConfigurationError(f"turn_discount must be > 0, got {config.turn_discount!r}")
+    if config.adv_norm not in ("none", "group", "batch"):
+        raise ConfigurationError(
+            f"adv_norm must be one of 'none', 'group', 'batch', got {config.adv_norm!r}"
+        )
     if config.record_trajectory_tape:
         if config.stream_minibatch_config is not None:
             raise ConfigurationError(
@@ -2366,6 +2449,7 @@ async def main(
                 "renderer_name": config.renderer_name,
                 "recipe_name": config.recipe_name,
                 "learning_rate": config.learning_rate,
+                "lr_warmup_steps": config.lr_warmup_steps,
                 "adam_beta1": config.adam_beta1,
                 "adam_beta2": config.adam_beta2,
                 "adam_eps": config.adam_eps,
@@ -2380,6 +2464,10 @@ async def main(
                 "kl_penalty_coef": config.kl_penalty_coef,
                 "kl_discount_factor": config.kl_discount_factor,
                 "remove_constant_reward_groups": config.remove_constant_reward_groups,
+                "drop_failed_trajectories": config.drop_failed_trajectories,
+                "turn_discount": config.turn_discount,
+                "adv_norm": config.adv_norm,
+                "normalize_loss_by_active_tokens": config.normalize_loss_by_active_tokens,
                 "max_steps": config.max_steps,
                 "seed": config.seed,
                 "deterministic": config.deterministic,
