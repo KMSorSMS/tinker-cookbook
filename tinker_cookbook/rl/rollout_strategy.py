@@ -131,12 +131,19 @@ class FailFast(RolloutStrategy):
             for idx, env in enumerate(envs)
         ]
         try:
-            trajectories: list[Trajectory] = list(await asyncio.gather(*tasks))
+            if tasks:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+                for t in done:
+                    exc = t.exception()
+                    if exc is not None:
+                        raise exc
+            trajectories: list[Trajectory] = [t.result() for t in tasks]
         except BaseException:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             raise
         return RolloutResult(trajectories=trajectories, envs=envs, errors=[])
 

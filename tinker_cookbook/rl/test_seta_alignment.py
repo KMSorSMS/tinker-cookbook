@@ -792,7 +792,13 @@ class TestDynamicSamplingRefill:
 
                 slot_tasks = [asyncio.create_task(_fast_slot()), asyncio.create_task(_slow_teardown_slot())]
                 try:
-                    await asyncio.gather(*slot_tasks)
+                    done, _ = await asyncio.wait(
+                        slot_tasks, return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    for st in done:
+                        exc = st.exception()
+                        if exc is not None:
+                            raise exc
                 except BaseException:
                     for st in slot_tasks:
                         if not st.done():
@@ -882,6 +888,7 @@ class TestVerifiersNonTrainableBranches:
             ok=True,
             reward=0.0,
             branches=[types.SimpleNamespace(trainable=False, nodes=[])],
+            metrics={},
             num_turns=3,
             num_input_tokens=100,
             num_output_tokens=50,

@@ -284,15 +284,25 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
             for slot_idx, slot in enumerate(slots)
         ]
         try:
-            episodes = await asyncio.gather(*slot_tasks)
+            if slot_tasks:
+                # Use asyncio.wait(FIRST_EXCEPTION) instead of asyncio.gather so outer
+                # cancellation does NOT pre-cancel children before our except handler
+                # cancels each non-done task exactly once (avoiding double-cancelling
+                # inside a slot's finally/sandbox-teardown block) and awaits all of them.
+                done, _ = await asyncio.wait(
+                    slot_tasks, return_when=asyncio.FIRST_EXCEPTION
+                )
+                for st in done:
+                    exc = st.exception()
+                    if exc is not None:
+                        raise exc
+            episodes = [st.result() for st in slot_tasks]
         except BaseException:
-            # Ensure every active slot (and its sandbox teardown finally-block) finishes
-            # unwinding before returning to the caller, rather than returning early on the
-            # first cancelled semaphore-parked slot.
             for st in slot_tasks:
                 if not st.done():
                     st.cancel()
-            await asyncio.gather(*slot_tasks, return_exceptions=True)
+            if slot_tasks:
+                await asyncio.gather(*slot_tasks, return_exceptions=True)
             raise
         traj_group = convert_episodes_to_trajectory_group(episodes)
         if step is not None:
