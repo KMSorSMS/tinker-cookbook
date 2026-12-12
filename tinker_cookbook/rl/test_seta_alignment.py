@@ -458,15 +458,16 @@ class TestZeroAdvantageSkipAndRawMetrics:
 
 
 class TestDynamicSamplingRefill:
-    def test_sync_refill_collects_target_mixed_groups_and_skips_when_none(
+    def test_sync_streaming_pool_refills_cancels_stragglers_and_rewinds(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
         from tinker_cookbook.rl import train as train_mod
 
         class _StepBuilder(EnvGroupBuilder):
-            def __init__(self, tag: str, rewards: list[float], step: int = 0):
+            def __init__(self, tag: str, rewards: list[float], delay: float = 0.0, step: int = 0):
                 self.tag = tag
                 self.rewards = rewards
+                self.delay = delay
                 self.step = step
 
             async def make_envs(self):  # type: ignore[override]
@@ -475,20 +476,21 @@ class TestDynamicSamplingRefill:
             def logging_tags(self) -> list[str]:
                 return [self.tag]
 
-        # Batch size = 2.
-        # Step 0 should need 2 waves:
-        #   wave 0: [all-bad, mixed-A] -> 1 mixed, deficit=1
-        #   wave 1: [mixed-B]          -> 2 mixed, DONE!
-        # Step 1 hits only all-bad groups up to multiplier=2 (4 groups) -> 0 mixed -> skip optim_step!
+        # Batch size = 2, pool_size = 3.
+        # Step 0 launches [t0_bad (fast), t1_slow_straggler (very slow!), t2_mixA (fast)].
+        #   - t0_bad finishes first -> discarded -> pool immediately pulls t3_mixB (fast)!
+        #   - t2_mixA and t3_mixB complete -> target_groups=2 reached!
+        #   - t1_slow_straggler is CANCELLED cleanly (zero stall!) and REWOUND to Step 1!
+        # Step 1 pulls rewound t1_slow_straggler (we shorten its delay on step 1) + t4_bad, t5_bad, t6_bad -> all bad -> skip optim_step!
         all_tasks = [
-            _StepBuilder("t0_bad", [0.0, 0.0], step=0),
-            _StepBuilder("t1_mixA", [1.0, 0.0], step=0),
-            _StepBuilder("t2_mixB", [1.0, 0.0], step=1),
-            _StepBuilder("t3_bad", [0.0, 0.0], step=1),
-            _StepBuilder("t4_bad", [0.0, 0.0], step=2),
-            _StepBuilder("t5_bad", [0.0, 0.0], step=2),
-            _StepBuilder("t6_bad", [0.0, 0.0], step=3),
-            _StepBuilder("t7_bad", [0.0, 0.0], step=3),
+            _StepBuilder("t0_bad", [0.0, 0.0], delay=0.01, step=0),
+            _StepBuilder("t1_straggler", [0.0, 0.0], delay=5.0, step=0),
+            _StepBuilder("t2_mixA", [1.0, 0.0], delay=0.02, step=1),
+            _StepBuilder("t3_mixB", [1.0, 0.0], delay=0.02, step=1),
+            _StepBuilder("t4_bad", [0.0, 0.0], delay=0.01, step=2),
+            _StepBuilder("t5_bad", [0.0, 0.0], delay=0.01, step=2),
+            _StepBuilder("t6_bad", [0.0, 0.0], delay=0.01, step=3),
+            _StepBuilder("t7_bad", [0.0, 0.0], delay=0.01, step=3),
         ]
 
         class _FakeDataset(RLDataset):
@@ -504,10 +506,19 @@ class TestDynamicSamplingRefill:
                 return _FakeDataset(), None
 
         observed_builder_steps: list[tuple[str, int]] = []
+        cancelled_tags: list[str] = []
 
         async def _fake_rollout(sampling_client, builder, **kwargs):
             del sampling_client, kwargs
             observed_builder_steps.append((builder.tag, builder.step))
+            # On step 1, let rewound straggler finish fast so step 1 tests all-bad skip quickly
+            delay = 0.01 if (builder.tag == "t1_straggler" and builder.step == 1) else builder.delay
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                cancelled_tags.append(builder.tag)
+                raise
             return TrajectoryGroup(
                 trajectories_G=[_make_prefix_traj([[10, 11]]) for _ in builder.rewards],
                 final_rewards_G=list(builder.rewards),
@@ -565,6 +576,7 @@ class TestDynamicSamplingRefill:
             remove_constant_reward_groups=True,
             dynamic_sampling_refill=True,
             dynamic_sampling_max_groups_multiplier=2,
+            dynamic_sampling_max_inflight_groups=3,
             drop_failed_trajectories=True,
             turn_discount=0.9,
             adv_norm="batch",
@@ -587,17 +599,21 @@ class TestDynamicSamplingRefill:
             )
         )
 
-        # Step 0 refilled across 2 waves (t0_bad, t1_mixA -> t2_mixB) and trained on BOTH mixed groups!
-        assert train_calls == [(0, ["t1_mixA", "t2_mixB"])]
-        # Builder steps were stamped to the active training step (t2_mixB came from ds batch 1 -> stamped 0!)
-        assert ("t2_mixB", 0) in observed_builder_steps
-        # Step 1 sampled 4 all-bad groups (2 * multiplier=2) and SKIPPED train_step completely!
+        # Step 0 trained on EXACTLY [t2_mixA, t3_mixB] without waiting 5s for t1_straggler!
+        assert train_calls == [(0, ["t2_mixA", "t3_mixB"])]
+        # Straggler was cleanly cancelled on step 0 AND rewound to run on step 1!
+        assert cancelled_tags == ["t1_straggler"]
+        assert ("t1_straggler", 0) in observed_builder_steps
+        assert ("t1_straggler", 1) in observed_builder_steps
+        assert ("t3_mixB", 0) in observed_builder_steps
+        # Step 1 saw 4 all-bad groups (multiplier=2 * batch=2) and SKIPPED train_step!
         assert len(logged_steps) == 2
         s0_metrics = logged_steps[0][1]
         s1_metrics = logged_steps[1][1]
         assert s0_metrics["env/all/raw_groups_sampled"] == 3.0
         assert s0_metrics["env/all/raw_effective_groups"] == 2.0
-        assert s0_metrics["env/all/raw_refill_waves"] == 2.0
+        assert s0_metrics["env/all/raw_cancelled_groups"] == 1.0
+        assert s0_metrics["env/all/raw_pool_size"] == 3.0
         assert s0_metrics["optim/lr"] == pytest.approx(1.7e-5 / 22.0)
         assert s1_metrics["env/all/raw_groups_sampled"] == 4.0
         assert s1_metrics["env/all/raw_effective_groups"] == 0.0

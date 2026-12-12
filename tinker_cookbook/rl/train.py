@@ -693,13 +693,17 @@ class Config:
     # Remove groups where all trajectories have identical reward.
     remove_constant_reward_groups: bool = False
     # Dynamic Sampling refill (sync training): when True alongside
-    # ``remove_constant_reward_groups=True``, keep pulling additional groups from
-    # the dataset in exact-deficit waves until ``groups_per_batch`` genuinely
-    # mixed-reward groups are collected (matching SETA / AReaL should_accept_fn).
+    # ``remove_constant_reward_groups=True``, continuously refill a concurrent
+    # worker pool of group rollouts from the dataset until ``groups_per_batch``
+    # genuinely mixed-reward groups are collected (matching SETA / AReaL
+    # should_accept_fn without wave-barrier straggler stalls).
     dynamic_sampling_refill: bool = False
     # Safety cap on total groups rolled out per training step during dynamic
     # refill, as a multiple of the base batch size (e.g. 6 * 8 = 48 max groups).
     dynamic_sampling_max_groups_multiplier: int = 6
+    # Maximum number of task groups kept in flight concurrently during dynamic
+    # refill (0 = default to base batch size, e.g. 8 groups in flight).
+    dynamic_sampling_max_inflight_groups: int = 0
     # Tolerance for errors during rollouts (container crashes, sandbox flakes, etc.).
     # None (default): the model's default strategy (MinViableGroup for
     # thinkingmachines/Inkling models, FailFast for everything else; see
@@ -2248,8 +2252,9 @@ async def do_sync_training(
                     builder: EnvGroupBuilder, group_idx: int
                 ) -> TrajectoryGroup | None:
                     t0 = time.perf_counter()
+                    completed = False
                     try:
-                        return await do_group_rollout_and_filter_constant_reward(
+                        res = await do_group_rollout_and_filter_constant_reward(
                             sampling_client,
                             builder,
                             max_tokens=config.max_tokens,
@@ -2264,73 +2269,142 @@ async def do_sync_training(
                                 else None
                             ),
                         )
+                        completed = True
+                        return res
                     finally:
-                        group_sampling_times.append(time.perf_counter() - t0)
+                        if completed:
+                            group_sampling_times.append(time.perf_counter() - t0)
 
                 use_refill = (
                     config.dynamic_sampling_refill and config.remove_constant_reward_groups
                 )
                 if use_refill:
-                    first_wave = _pull_builders(base_groups_per_batch, i_batch)
-                    target_groups = len(first_wave)
+                    target_groups = base_groups_per_batch
                     max_total_groups = target_groups * config.dynamic_sampling_max_groups_multiplier
-                    all_successful: list[tuple[EnvGroupBuilder, TrajectoryGroup]] = []
-                    accepted_pairs: list[tuple[EnvGroupBuilder, TrajectoryGroup]] = []
-                    total_attempted = 0
-                    wave_num = 0
-                    next_wave = first_wave
+                    pool_size = (
+                        config.dynamic_sampling_max_inflight_groups
+                        if config.dynamic_sampling_max_inflight_groups > 0
+                        else target_groups
+                    )
+                    pool_size = max(1, min(pool_size, max_total_groups))
 
-                    async with trace.scope_span("sampling"):
-                        with _get_logtree_scope(
-                            output_dir=iter_dir,
-                            num_groups_to_log=config.num_groups_to_log,
-                            f_name="train",
-                            scope_name=f"RL Iteration {i_batch}",
-                            iteration=i_batch,
-                            store=ml_logger.store,
-                        ):
-                            while (
-                                next_wave
-                                and len(accepted_pairs) < target_groups
-                                and total_attempted < max_total_groups
+                    all_completed: list[tuple[int, EnvGroupBuilder, TrajectoryGroup]] = []
+                    accepted_entries: list[tuple[int, EnvGroupBuilder, TrajectoryGroup]] = []
+                    in_flight: dict[asyncio.Task[TrajectoryGroup | None], tuple[int, EnvGroupBuilder]] = {}
+                    total_launched = 0
+                    cancelled_count = 0
+                    rewind_entries: list[tuple[int, EnvGroupBuilder]] = []
+
+                    def _launch_next_group() -> bool:
+                        nonlocal total_launched
+                        if total_launched >= max_total_groups:
+                            return False
+                        pulled = _pull_builders(1, i_batch)
+                        if not pulled:
+                            return False
+                        builder = pulled[0]
+                        seq_idx = total_launched
+                        total_launched += 1
+                        task = asyncio.create_task(
+                            _timed_group_rollout(builder, seq_idx),
+                            name=f"refill_step{i_batch}_grp{seq_idx}",
+                        )
+                        in_flight[task] = (seq_idx, builder)
+                        return True
+
+                    pbar = tqdm(
+                        total=target_groups,
+                        desc=f"Sampling batch {i_batch} (pool={pool_size})",
+                    )
+                    try:
+                        async with trace.scope_span("sampling"):
+                            with _get_logtree_scope(
+                                output_dir=iter_dir,
+                                num_groups_to_log=config.num_groups_to_log,
+                                f_name="train",
+                                scope_name=f"RL Iteration {i_batch}",
+                                iteration=i_batch,
+                                store=ml_logger.store,
                             ):
-                                wave_start_idx = total_attempted
-                                wave_results = await gather_with_progress(
-                                    (
-                                        _timed_group_rollout(builder, wave_start_idx + i)
-                                        for i, builder in enumerate(next_wave)
-                                    ),
-                                    desc=(
-                                        f"Sampling batch {i_batch}"
-                                        if wave_num == 0
-                                        else f"Refilling batch {i_batch} wave {wave_num} ({len(accepted_pairs)}/{target_groups})"
-                                    ),
-                                )
-                                total_attempted += len(next_wave)
-                                wave_num += 1
-                                if error_counter is not None:
-                                    for result in wave_results:
-                                        error_counter.ingest(result)
-                                for builder, tg in safezip(next_wave, wave_results):
-                                    if tg is None:
-                                        continue
-                                    all_successful.append((builder, tg))
-                                    if group_has_non_constant_rewards(
-                                        tg,
-                                        drop_failed_trajectories=config.drop_failed_trajectories,
-                                    ):
-                                        accepted_pairs.append((builder, tg))
-                                deficit = target_groups - len(accepted_pairs)
-                                remaining_budget = max_total_groups - total_attempted
-                                if deficit > 0 and remaining_budget > 0:
-                                    next_wave = _pull_builders(
-                                        min(deficit, remaining_budget), i_batch
-                                    )
-                                else:
-                                    next_wave = []
+                                while len(in_flight) < pool_size and _launch_next_group():
+                                    pass
 
-                    metrics["env/all/raw_refill_waves"] = float(wave_num)
-                    successful = all_successful
+                                while in_flight and len(accepted_entries) < target_groups:
+                                    done_tasks, _ = await asyncio.wait(
+                                        in_flight.keys(),
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    # Process completions in deterministic launch order
+                                    finished = sorted(
+                                        ((in_flight.pop(t), t) for t in done_tasks),
+                                        key=lambda item: item[0][0],
+                                    )
+                                    for (seq_idx, builder), task in finished:
+                                        tg = task.result()
+                                        if error_counter is not None:
+                                            error_counter.ingest(tg)
+                                        if tg is None:
+                                            continue
+                                        is_mixed = group_has_non_constant_rewards(
+                                            tg,
+                                            drop_failed_trajectories=config.drop_failed_trajectories,
+                                        )
+                                        if is_mixed and len(accepted_entries) >= target_groups:
+                                            # Excess mixed group finished in the same tick:
+                                            # rewind to dataset buffer so it runs on the next step.
+                                            rewind_entries.append((seq_idx, builder))
+                                            continue
+                                        all_completed.append((seq_idx, builder, tg))
+                                        if is_mixed:
+                                            accepted_entries.append((seq_idx, builder, tg))
+                                            pbar.update(1)
+                                    pbar.set_postfix(
+                                        done=len(all_completed),
+                                        inflight=len(in_flight),
+                                        launched=total_launched,
+                                    )
+                                    while (
+                                        len(accepted_entries) < target_groups
+                                        and len(in_flight) < pool_size
+                                        and _launch_next_group()
+                                    ):
+                                        pass
+
+                                # Cancel remaining in-flight tasks cleanly so verifiers/AgentENV
+                                # finally-blocks tear down every active sandbox, and rewind
+                                # their builders to the front of ds_builder_buffer.
+                                if in_flight:
+                                    remaining_items = sorted(
+                                        ((meta[0], meta[1], t) for t, meta in in_flight.items()),
+                                        key=lambda item: item[0],
+                                    )
+                                    cancelled_count = len(remaining_items)
+                                    for _, _, t in remaining_items:
+                                        t.cancel()
+                                    await asyncio.gather(
+                                        *(t for _, _, t in remaining_items),
+                                        return_exceptions=True,
+                                    )
+                                    for seq_idx, builder, _ in remaining_items:
+                                        rewind_entries.append((seq_idx, builder))
+                                    in_flight.clear()
+                    finally:
+                        if in_flight:
+                            leaked = list(in_flight.keys())
+                            for t in leaked:
+                                t.cancel()
+                            await asyncio.gather(*leaked, return_exceptions=True)
+                            in_flight.clear()
+                        pbar.close()
+
+                    if rewind_entries:
+                        rewind_entries.sort(key=lambda item: item[0])
+                        ds_builder_buffer[:0] = [b for _, b in rewind_entries]
+
+                    all_completed.sort(key=lambda item: item[0])
+                    metrics["env/all/raw_cancelled_groups"] = float(cancelled_count)
+                    metrics["env/all/raw_pool_size"] = float(pool_size)
+                    successful = [(b, tg) for _, b, tg in all_completed]
                 else:
                     # Standard fixed-size sync batch sampling
                     env_group_builders_P = dataset.get_batch(i_batch)
@@ -2533,6 +2607,10 @@ async def main(
         raise ConfigurationError(
             f"dynamic_sampling_max_groups_multiplier must be >= 1, got {config.dynamic_sampling_max_groups_multiplier!r}"
         )
+    if config.dynamic_sampling_max_inflight_groups < 0:
+        raise ConfigurationError(
+            f"dynamic_sampling_max_inflight_groups must be >= 0, got {config.dynamic_sampling_max_inflight_groups!r}"
+        )
     if config.dynamic_sampling_refill and not config.remove_constant_reward_groups:
         raise ConfigurationError(
             "dynamic_sampling_refill=True requires remove_constant_reward_groups=True"
@@ -2609,6 +2687,7 @@ async def main(
                 "remove_constant_reward_groups": config.remove_constant_reward_groups,
                 "dynamic_sampling_refill": config.dynamic_sampling_refill,
                 "dynamic_sampling_max_groups_multiplier": config.dynamic_sampling_max_groups_multiplier,
+                "dynamic_sampling_max_inflight_groups": config.dynamic_sampling_max_inflight_groups,
                 "drop_failed_trajectories": config.drop_failed_trajectories,
                 "turn_discount": config.turn_discount,
                 "adv_norm": config.adv_norm,
