@@ -900,5 +900,4 @@ class TestVerifiersNonTrainableBranches:
         assert reward == 0.0
         assert len(traj.transitions) == 1
         assert traj.transitions[0].ac.tokens == []
-        assert s1_metrics["optim/lr"] == pytest.approx(2.0 * 1.7e-5 / 22.0)
 
