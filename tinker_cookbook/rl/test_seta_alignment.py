@@ -22,6 +22,7 @@ import math
 import types
 from typing import Any
 
+import chz
 import pytest
 import tinker
 import torch
@@ -497,6 +498,7 @@ class TestDynamicSamplingRefill:
             def get_batch(self, index: int):
                 return all_tasks[index * 2 : (index + 1) * 2]
 
+        @chz.chz
         class _FakeDatasetBuilder(RLDatasetBuilder):
             async def __call__(self):
                 return _FakeDataset(), None
