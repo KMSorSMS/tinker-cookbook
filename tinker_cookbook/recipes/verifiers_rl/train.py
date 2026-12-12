@@ -92,6 +92,7 @@ class CLIConfig:
     # logging configuration
     eval_every: int = 0
     save_every: int = 10
+    rolling_save_every: int = 0
     log_path: str | None = None
     wandb_project: str | None = None
     wandb_name: str | None = None
@@ -190,6 +191,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
         log_path=log_path,
         eval_every=cli_config.eval_every,
         save_every=cli_config.save_every,
+        rolling_save_every=cli_config.rolling_save_every,
         stream_minibatch_config=None,
         max_steps=cli_config.max_steps,
         seed=cli_config.seed,
