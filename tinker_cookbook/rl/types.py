@@ -395,6 +395,16 @@ class EnvGroupBuilder(ABC):
         """
         return []
 
+    def with_step(self, step: int) -> "EnvGroupBuilder":
+        """Optional protocol hook to bind the current training iteration index.
+
+        Override when a builder records step metadata (e.g. trace group IDs).
+        Frozen dataclass builders may return a shallow copy; mutable builders
+        may update in place and return ``self``. Default is a no-op.
+        """
+        del step
+        return self
+
 
 @dataclass
 class TrajectoryGroup:
