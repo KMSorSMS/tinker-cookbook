@@ -672,3 +672,58 @@ async def test_sync_periodic_saves_still_work():
         assert result["state_path"] == "tinker://run/state/000005"
         assert result["sampler_path"] == "tinker://run/sampler/000005"
         assert mgr._pending_periodic_task is None
+
+
+def test_checkpoint_manager_rolling_writes_via_real_training_run_store(tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from tinker_cookbook.checkpoint_utils import CheckpointManager, load_checkpoints_file
+    from tinker_cookbook.stores.storage import LocalStorage
+    from tinker_cookbook.stores.training_store import TrainingRunStore
+
+    store = TrainingRunStore(LocalStorage(tmp_path))
+
+    class _FakeFuture:
+        def __init__(self, path):
+            self._path = path
+        async def result_async(self):
+            return MagicMock(path=self._path)
+
+    training_client = MagicMock()
+    training_client.save_state_async = AsyncMock(
+        side_effect=[
+            _FakeFuture("tinker://m1/weights/000001"),
+            _FakeFuture("tinker://m1/weights/000002"),
+        ]
+    )
+    rest_client = MagicMock()
+    rest_client.delete_checkpoint_from_tinker_path_async = AsyncMock()
+    service_client = MagicMock()
+    service_client.create_rest_client.return_value = rest_client
+
+    mgr = CheckpointManager(
+        training_client=training_client,
+        service_client=service_client,
+        log_path=str(tmp_path),
+        save_every=20,
+        rolling_save_every=1,
+        store=store,
+    )
+
+    async def _run():
+        await mgr.maybe_save_rolling_async(step=1, loop_state={"batch": 1, "ds_batch_cursor": 6})
+        await mgr._resolve_pending_rolling_async()
+        await mgr.maybe_save_rolling_async(step=2, loop_state={"batch": 2, "ds_batch_cursor": 10})
+        await mgr._resolve_pending_rolling_async()
+
+    asyncio.run(_run())
+    ckpts = load_checkpoints_file(str(tmp_path))
+    assert len(ckpts) == 2
+    assert ckpts[0].name == "000001"
+    assert ckpts[0].state_path == "tinker://m1/weights/000001"
+    assert ckpts[0].extra.get("ds_batch_cursor") == 6
+    assert ckpts[0].extra.get("rolling") is True
+    assert ckpts[1].name == "000002"
+    rest_client.delete_checkpoint_from_tinker_path_async.assert_awaited_once_with(
+        "tinker://m1/weights/000001"
+    )

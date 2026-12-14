@@ -574,6 +574,7 @@ class CheckpointManager:
         rolling_ttl_seconds: int = 7200,
         store: "TrainingRunStore | None" = None,
         async_periodic_saves: bool = False,
+        initial_prev_rolling_path: str | None = None,
     ) -> None:
         self._training_client = training_client
         self._service_client = service_client
@@ -589,7 +590,7 @@ class CheckpointManager:
 
         self._pending_rolling_task: asyncio.Task[None] | None = None
         self._pending_periodic_task: asyncio.Task[dict[str, str]] | None = None
-        self._prev_state_path: str | None = None
+        self._prev_state_path: str | None = initial_prev_rolling_path
 
         self._last_saved_tokens: int = 0
         self._last_saved_wall_time: float = time.perf_counter()
@@ -619,12 +620,13 @@ class CheckpointManager:
     async def save_periodic_async(self, step: int, loop_state: dict[str, Any]) -> dict[str, str]:
         """Save a periodic checkpoint (state + sampler) and return paths.
 
-        Callers that need the returned ``sampler_path`` (e.g. to create a
-        sampling client) should call :meth:`should_save_periodic` first, then
-        this method directly.
+        Drains any in-flight rolling checkpoint first so ``checkpoints.jsonl``
+        stays strictly monotonic, then deletes the superseded rolling checkpoint
+        once the periodic checkpoint commits.
         """
+        await self._resolve_pending_rolling_async()
         async with trace.scope_span("save_checkpoint"):
-            return await save_checkpoint_async(
+            paths = await save_checkpoint_async(
                 training_client=self._training_client,
                 name=f"{step:06d}",
                 log_path=self._log_path,
@@ -633,6 +635,8 @@ class CheckpointManager:
                 ttl_seconds=self._ttl_seconds,
                 store=self._store,
             )
+        await self._delete_prev_async()
+        return paths
 
     def save_periodic(self, step: int, loop_state: dict[str, Any]) -> dict[str, str]:
         """Synchronous version of :meth:`save_periodic_async`."""
@@ -651,8 +655,10 @@ class CheckpointManager:
     # Rolling checkpoints
     # ------------------------------------------------------------------
 
-    def _should_save_rolling(self, step: int) -> bool:
+    def _should_save_rolling(self, step: int, *, periodic_fired: bool = False) -> bool:
         """Return True if *step* warrants a rolling save."""
+        if periodic_fired:
+            return False
         if self._rolling_save_every <= 0 or step <= 0:
             return False
         if step % self._rolling_save_every != 0:
@@ -660,20 +666,38 @@ class CheckpointManager:
         # Skip when a periodic checkpoint fires on the same step.
         return not (self._save_every > 0 and step % self._save_every == 0)
 
-    async def maybe_save_rolling_async(self, step: int, loop_state: dict[str, Any]) -> None:
-        """Resolve any pending rolling save, then fire a new one if *step* warrants it.
+    async def maybe_save_rolling_async(
+        self,
+        step: int,
+        loop_state: dict[str, Any],
+        *,
+        periodic_fired: bool = False,
+    ) -> None:
+        """Resolve any pending rolling save, synchronously submit the next save,
+        and await completion/cleanup in a background ``asyncio.Task``.
 
-        The save runs as a background ``asyncio.Task`` so it overlaps with the
-        next training step.
+        Synchronously submitting ``save_state_async`` before returning guarantees
+        strict server-side ``seq_id`` ordering before the next step's
+        ``forward_backward`` / ``optim_step`` while still overlapping disk I/O
+        with rollout sampling.
         """
         await self._resolve_pending_rolling_async()
 
-        if not self._should_save_rolling(step):
+        if not self._should_save_rolling(step, periodic_fired=periodic_fired):
+            return
+
+        name = f"{step:06d}"
+        try:
+            state_future = await self._training_client.save_state_async(
+                name, ttl_seconds=self._rolling_ttl_seconds
+            )
+        except Exception:
+            logger.warning("Rolling checkpoint save failed", exc_info=True)
             return
 
         self._pending_rolling_task = asyncio.create_task(
-            self._do_rolling_save_async(step, loop_state),
-            name=f"rolling_checkpoint_{step:06d}",
+            self._finish_rolling_save_async(name, state_future, loop_state),
+            name=f"rolling_checkpoint_{name}",
         )
 
     def maybe_save_rolling(self, step: int, loop_state: dict[str, Any]) -> None:
@@ -711,7 +735,8 @@ class CheckpointManager:
         the same point (SL, DPO).
         """
         result: dict[str, str] | None = None
-        if self.should_save_periodic(step, elapsed_tokens=elapsed_tokens):
+        periodic_fired = self.should_save_periodic(step, elapsed_tokens=elapsed_tokens)
+        if periodic_fired:
             if self._async_periodic_saves:
                 await self._resolve_pending_periodic_async()
                 self._pending_periodic_task = asyncio.create_task(
@@ -722,7 +747,7 @@ class CheckpointManager:
                 result = await self.save_periodic_async(step, loop_state)
             self._last_saved_tokens = elapsed_tokens
             self._last_saved_wall_time = time.perf_counter()
-        await self.maybe_save_rolling_async(step, loop_state)
+        await self.maybe_save_rolling_async(step, loop_state, periodic_fired=periodic_fired)
         return result
 
     def maybe_save(
@@ -734,11 +759,13 @@ class CheckpointManager:
     ) -> dict[str, str] | None:
         """Synchronous version of :meth:`maybe_save_async`."""
         result: dict[str, str] | None = None
-        if self.should_save_periodic(step, elapsed_tokens=elapsed_tokens):
+        periodic_fired = self.should_save_periodic(step, elapsed_tokens=elapsed_tokens)
+        if periodic_fired:
             result = self.save_periodic(step, loop_state)
             self._last_saved_tokens = elapsed_tokens
             self._last_saved_wall_time = time.perf_counter()
-        self.maybe_save_rolling(step, loop_state)
+        if not periodic_fired:
+            self.maybe_save_rolling(step, loop_state)
         return result
 
     # ------------------------------------------------------------------
@@ -753,9 +780,10 @@ class CheckpointManager:
         deleted so that the last entry in ``checkpoints.jsonl`` always points
         to valid server-side data.
         """
-        # Drain any in-flight periodic save so its record lands in
-        # checkpoints.jsonl *before* the final record.
+        # Drain any in-flight periodic AND rolling saves so their records land in
+        # checkpoints.jsonl strictly *before* the final record.
         await self._resolve_pending_periodic_async()
+        await self._resolve_pending_rolling_async()
         paths = await save_checkpoint_async(
             training_client=self._training_client,
             name="final",
@@ -828,23 +856,32 @@ class CheckpointManager:
             logger.warning("Background periodic checkpoint save failed", exc_info=True)
         self._pending_periodic_task = None
 
-    async def _do_rolling_save_async(self, step: int, loop_state: dict[str, Any]) -> None:
-        name = f"{step:06d}"
-        paths = await save_checkpoint_async(
-            training_client=self._training_client,
-            name=name,
-            log_path=self._log_path,
-            loop_state={**loop_state, "rolling": True},
-            kind="state",
-            ttl_seconds=self._rolling_ttl_seconds,
-            store=self._store,
+    async def _finish_rolling_save_async(
+        self, name: str, state_future: Any, loop_state: dict[str, Any]
+    ) -> None:
+        state_result = await state_future.result_async()
+        new_state_path = state_result.path
+        record = CheckpointRecord.from_dict(
+            {"name": name, **loop_state, "rolling": True, "state_path": new_state_path}
         )
-        new_state_path = paths.get("state_path")
+        if self._store is not None:
+            self._store.write_checkpoint(record.to_dict())
+        else:
+            with open(Path(self._log_path) / "checkpoints.jsonl", "a") as f:
+                f.write(json.dumps(record.to_dict()) + "\n")
+        logger.info("Saved checkpoints: %s", {"state_path": new_state_path})
 
         # Delete the previous rolling checkpoint now that the new one is saved.
         await self._delete_prev_async()
 
         self._prev_state_path = new_state_path
+
+    async def _do_rolling_save_async(self, step: int, loop_state: dict[str, Any]) -> None:
+        name = f"{step:06d}"
+        state_future = await self._training_client.save_state_async(
+            name, ttl_seconds=self._rolling_ttl_seconds
+        )
+        await self._finish_rolling_save_async(name, state_future, loop_state)
 
     async def _delete_prev_async(self) -> None:
         if self._prev_state_path is None:

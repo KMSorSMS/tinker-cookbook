@@ -420,6 +420,7 @@ class _RolloutTask:
     strategy: RolloutStrategy = field(default_factory=FailFast)
     termination: TerminationRewardPolicy | None = None
     rollout_seed: int | None = None
+    drop_failed_trajectories: bool = False
 
 
 def _run_rollout_sync(task: _RolloutTask) -> TrajectoryGroup | None:
@@ -439,6 +440,7 @@ def _run_rollout_sync(task: _RolloutTask) -> TrajectoryGroup | None:
             strategy=task.strategy,
             termination=task.termination,
             rollout_seed=task.rollout_seed,
+            drop_failed_trajectories=task.drop_failed_trajectories,
         )
     )
 
@@ -454,6 +456,7 @@ async def do_group_rollout_and_filter_constant_reward(
     strategy: RolloutStrategy | None = None,
     termination: TerminationRewardPolicy | None = None,
     rollout_seed: int | None = None,
+    drop_failed_trajectories: bool = False,
 ) -> TrajectoryGroup | None:
     """Run a group rollout, optionally dispatching to an external executor.
 
@@ -517,6 +520,7 @@ async def do_group_rollout_and_filter_constant_reward(
             strategy=strategy,
             termination=termination,
             rollout_seed=rollout_seed,
+            drop_failed_trajectories=drop_failed_trajectories,
         )
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(executor, _run_rollout_sync, task)
@@ -531,6 +535,7 @@ async def do_group_rollout_and_filter_constant_reward(
         strategy=strategy,
         termination=termination,
         rollout_seed=rollout_seed,
+        drop_failed_trajectories=drop_failed_trajectories,
     )
 
 
@@ -544,6 +549,7 @@ async def _do_group_rollout_and_filter_constant_reward_impl(
     strategy: RolloutStrategy | None = None,
     termination: TerminationRewardPolicy | None = None,
     rollout_seed: int | None = None,
+    drop_failed_trajectories: bool = False,
 ) -> TrajectoryGroup | None:
     if strategy is None:
         strategy = FailFast()
@@ -570,7 +576,12 @@ async def _do_group_rollout_and_filter_constant_reward_impl(
         logger.warning(f"Rollout error ({type(e).__name__}), skipping group: {e}")
         return None
 
-    # Remove if all trajectories have the same reward
-    if do_remove_constant_reward_groups and all_same(trajectory_group.get_total_rewards()):
-        return None
+    # Remove if all (valid) trajectories have the same reward
+    if do_remove_constant_reward_groups:
+        from tinker_cookbook.rl.data_processing import group_has_non_constant_rewards
+
+        if not group_has_non_constant_rewards(
+            trajectory_group, drop_failed_trajectories=drop_failed_trajectories
+        ):
+            return None
     return trajectory_group
