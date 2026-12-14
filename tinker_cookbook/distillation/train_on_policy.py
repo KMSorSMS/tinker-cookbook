@@ -254,6 +254,7 @@ async def do_train_step_and_get_sampling_client(
     )
     metrics.update(prepare_minibatch_metrics)
 
+    training_entropies_D: list[torch.Tensor] = []
     async with trace.scope_span("train"):
         training_logprobs_D = await train_step(
             data_D=data_D,
@@ -263,6 +264,7 @@ async def do_train_step_and_get_sampling_client(
             loss_fn=config.loss_fn,
             loss_fn_config=config.loss_fn_config,
             metrics=metrics,
+            training_entropies_out=training_entropies_D,
         )
 
     sampling_client, full_batch_metrics = await compute_full_batch_metrics_and_get_sampling_client(
@@ -273,6 +275,9 @@ async def do_train_step_and_get_sampling_client(
         data_D,
         training_logprobs_D,
         config.compute_post_kl,
+        training_entropies_D=(training_entropies_D or None),
+        loss_fn=config.loss_fn,
+        loss_fn_config=config.loss_fn_config,
     )
     metrics.update(full_batch_metrics)
 
