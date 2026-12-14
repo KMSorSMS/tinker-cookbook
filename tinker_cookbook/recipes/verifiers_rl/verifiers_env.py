@@ -81,6 +81,58 @@ def load_vf_env(vf_env_id: str, vf_env_args: dict | None = None) -> vf.Env:
     return vf.load_environment(vf.resolve_env_config(raw))
 
 
+_VF_STOP_CONDITION_MAP: dict[str, str] = {
+    "max_output_tokens": "length",
+    "max_total_tokens": "max_tokens",
+    "max_tokens_exceeded": "max_tokens",
+    "max_turn_tokens": "length",
+    "max_input_tokens": "context_overflow",
+    "prompt_too_long": "context_overflow",
+    "context_length_exceeded": "context_overflow",
+    "compaction_failed": "context_overflow",
+    "max_turns": "max_turns",
+    "agent_timeout": "timeout",
+    "agent_completed": "completed",
+}
+
+_POLICY_OVERFLOW_STOP_CONDITIONS = frozenset(
+    {"prompt_too_long", "max_input_tokens", "context_length_exceeded", "compaction_failed"}
+)
+_INFRA_TIMEOUT_STOP_CONDITIONS = frozenset(
+    {"setup_timeout", "finalize_timeout", "scoring_timeout"}
+)
+
+
+def _has_non_provider_error(trace: vf.Trace) -> bool:
+    """Return True if ``trace.errors`` records any non-provider failure (sandbox/task/harness/etc.)."""
+    return any(
+        getattr(err, "type", None) != "ProviderError"
+        for err in (getattr(trace, "errors", None) or ())
+    )
+
+
+def _finish_reason_to_stop_reason(finish_reason: str | None) -> tinker.StopReason | None:
+    if finish_reason == "length":
+        return "length"
+    if isinstance(finish_reason, str) and finish_reason:
+        return "stop"
+    return None
+
+
+def _resolve_trace_stop_reason(
+    trace: vf.Trace,
+    turn_stop_reasons: Sequence[tinker.StopReason | None],
+) -> str | None:
+    sc = getattr(trace, "stop_condition", None)
+    if isinstance(sc, str) and sc:
+        return _VF_STOP_CONDITION_MAP.get(sc, sc)
+    if any(sr == "length" for sr in turn_stop_reasons) or bool(
+        getattr(trace, "is_truncated", False)
+    ):
+        return "length"
+    return None
+
+
 def _trace_metrics(trace: vf.Trace, failed: bool = False) -> Metrics:
     metrics: Metrics = {
         name: float(value) for name, value in trace.metrics.items() if value is not None
@@ -136,23 +188,52 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
             f"trace from agent {trace.agent.name!r} is not trainable; this recipe trains "
             "single-agent verifiers environments whose one agent is the policy"
         )
-    if not episode.ok or not trace.ok:
+    sc = getattr(trace, "stop_condition", None)
+    if sc in _INFRA_TIMEOUT_STOP_CONDITIONS:
+        # Verifier/infra timed out before grading completed; treat as rollout_failed
+        # rather than a spurious 0.0 policy failure.
         return failed, trace.reward, _trace_metrics(trace, failed=True)
+    is_policy_overflow = sc in _POLICY_OVERFLOW_STOP_CONDITIONS
+    if not episode.ok or not trace.ok:
+        if not is_policy_overflow or _has_non_provider_error(trace):
+            return failed, trace.reward, _trace_metrics(trace, failed=True)
+        # Endogenous policy context overflow: keep sampled turns in training with
+        # reward=0.0 (rollout_failed=0.0) so repetition/bloat receives negative
+        # advantage instead of survivorship-bias exclusion. If no trainable turns
+        # were sampled (e.g. initial prompt already exceeded limit), mark failed.
+        failed = Trajectory(
+            transitions=failed.transitions,
+            final_ob=failed.final_ob,
+            stop_reason="context_overflow",
+        )
     # verifiers marks a rejected compaction attempt (a leaf the harness never
     # resumed from) as a non-trainable branch; those are not training data.
     branches = [b for b in trace.branches if b.trainable]
     if not branches:
         if trace.branches:
-            raise ValueError(
-                "trace's only branches are compaction attempts the harness never resumed "
-                "from; verifiers marks them non-trainable and this recipe cannot train them"
+            logger.warning(
+                "trace's only branches (%d) are non-trainable compaction attempts; "
+                "marking episode as rollout_failed instead of aborting group",
+                len(trace.branches),
             )
         return failed, trace.reward, _trace_metrics(trace, failed=True)
+
+    # Map each sampled MessageNode identity -> ModelCall.finish_reason when recorded.
+    call_finish_by_node_id: dict[int, str | None] = {}
+    trace_nodes = getattr(trace, "nodes", None) or ()
+    for call in getattr(trace, "calls", None) or ():
+        if getattr(call, "error", None) is not None:
+            continue
+        node_idx = getattr(call, "node", None)
+        if node_idx is not None and 0 <= node_idx < len(trace_nodes):
+            call_finish_by_node_id[id(trace_nodes[node_idx])] = getattr(
+                call, "finish_reason", None
+            )
 
     # Walk every branch. Each branch has its own context (a handoff branch starts
     # from the summary prompt), and a node shared with an earlier branch is only
     # emitted the first time it is seen.
-    spans: list[tuple[list[int], list[int], list[float]]] = []
+    spans: list[tuple[list[int], list[int], list[float], tinker.StopReason | None]] = []
     emitted: set[int] = set()
     for branch in branches:
         context: list[int] = []
@@ -181,7 +262,10 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
                 emitted.add(id(node))
                 scaffold = token_ids[: len(token_ids) - num_sampled]
                 sampled = token_ids[len(token_ids) - num_sampled :]
-                spans.append((context + scaffold, sampled, node_logprobs))
+                turn_stop_reason = _finish_reason_to_stop_reason(
+                    call_finish_by_node_id.get(id(node))
+                )
+                spans.append((context + scaffold, sampled, node_logprobs, turn_stop_reason))
             context.extend(token_ids)
 
     if not spans:
@@ -196,16 +280,25 @@ def _episode_to_trajectory(episode: vf.Episode) -> tuple[Trajectory, float, Metr
     transitions = [
         Transition(
             ob=tinker.ModelInput.from_ints(observation),
-            ac=TokensWithLogprobs(tokens=action, maybe_logprobs=logprobs),
+            ac=TokensWithLogprobs(
+                tokens=action,
+                maybe_logprobs=logprobs,
+                stop_reason=turn_stop_reason,
+            ),
             reward=0.0,
             episode_done=index == len(spans) - 1,
         )
-        for index, (observation, action, logprobs) in enumerate(spans)
+        for index, (observation, action, logprobs, turn_stop_reason) in enumerate(spans)
     ]
-    trajectory = Trajectory(
-        transitions=transitions, final_ob=tinker.ModelInput.from_ints(context)
+    traj_stop_reason = _resolve_trace_stop_reason(
+        trace, [turn_stop_reason for _, _, _, turn_stop_reason in spans]
     )
-    return trajectory, trace.reward, _trace_metrics(trace)
+    trajectory = Trajectory(
+        transitions=transitions,
+        final_ob=tinker.ModelInput.from_ints(context),
+        stop_reason="context_overflow" if is_policy_overflow else traj_stop_reason,
+    )
+    return trajectory, trace.reward, _trace_metrics(trace, failed=False)
 
 
 def convert_episodes_to_trajectory_group(episodes: Sequence[vf.Episode]) -> TrajectoryGroup:
@@ -356,6 +449,10 @@ class VerifiersEnvGroupBuilder(EnvGroupBuilder):
 
     async def make_envs(self):
         return []  # unused: train.py overrides the group rollout wholesale
+
+    def with_step(self, step: int) -> "VerifiersEnvGroupBuilder":
+        self.step = step
+        return self
 
     def logging_tags(self) -> list[str]:
         if not self.tag_by_task_name:

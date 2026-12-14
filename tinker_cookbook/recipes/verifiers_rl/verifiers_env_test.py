@@ -371,7 +371,7 @@ class TestNonTrainableBranches:
         [transition] = group.trajectories_G[0].transitions
         assert transition.ac.tokens == [2]
 
-    def test_only_rejected_attempts_is_rejected(self) -> None:
+    def test_only_rejected_attempts_is_marked_rollout_failed(self) -> None:
         from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
             convert_episodes_to_trajectory_group,
         )
@@ -383,5 +383,141 @@ class TestNonTrainableBranches:
             ]
         )
         assert [getattr(b, "trainable", None) for b in episode.traces[0].branches] == [False]
-        with pytest.raises(ValueError, match="compaction"):
-            convert_episodes_to_trajectory_group([episode])
+        group = convert_episodes_to_trajectory_group([episode])
+        assert group.metrics_G[0]["rollout_failed"] == 1.0
+        assert group.trajectories_G[0].transitions[0].ac.tokens == []
+
+
+class TestOverflowGradingAndTimeoutGuards:
+    def _make_ep(
+        self,
+        *,
+        stop_condition: str | None,
+        ok: bool = True,
+        rewards: dict | None = None,
+        errors: list | None = None,
+    ):
+        import verifiers.v1 as vf
+
+        trace = vf.Trace(
+            task=vf.TraceTask(type="Task", data=vf.TaskData.model_validate({"idx": 0})),
+            agent=vf.AgentInfo(config=vf.AgentConfig.model_validate({})),
+            nodes=[
+                _user_node([1, 2]),
+                _assistant_node(parent=0, scaffold=[3], sampled=[4, 5], logprobs=[-0.1, -0.2]),
+            ],
+            rewards=rewards if rewards is not None else {},
+            metrics={},
+            errors=errors if errors is not None else [],
+            is_completed=True,
+            ok=ok,
+            stop_condition=stop_condition,
+        )
+        return vf.Episode(task=trace.task, traces=[trace], ok=ok)
+
+    def test_graded_policy_overflow_preserves_verified_reward(self) -> None:
+        import verifiers.v1 as vf
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        ep = self._make_ep(
+            stop_condition="prompt_too_long",
+            ok=True,
+            rewards={"reward": vf.Reward(score=0.75)},
+        )
+        group = convert_episodes_to_trajectory_group([ep])
+        assert group.final_rewards_G == [pytest.approx(0.75)]
+        assert "rollout_failed" not in group.metrics_G[0]
+        assert group.trajectories_G[0].stop_reason == "context_overflow"
+        assert group.trajectories_G[0].transitions[0].ac.tokens == [4, 5]
+
+    @pytest.mark.parametrize("sc", ["prompt_too_long", "context_length_exceeded"])
+    def test_unscored_crash_overflow_gives_zero_reward_and_trains(self, sc: str) -> None:
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        # Unscored crash (rewards empty or all-None) falls back to 0.0 while keeping
+        # rollout_failed absent so policy overflow remains trainable.
+        ep_empty = self._make_ep(stop_condition=sc, ok=False, rewards={})
+        ep_none = self._make_ep(stop_condition=sc, ok=False, rewards={"reward": None})
+        group = convert_episodes_to_trajectory_group([ep_empty, ep_none])
+        assert group.final_rewards_G == [0.0, 0.0]
+        assert all("rollout_failed" not in m for m in group.metrics_G)
+        assert all(t.stop_reason == "context_overflow" for t in group.trajectories_G)
+        assert all(t.transitions[0].ac.tokens == [4, 5] for t in group.trajectories_G)
+
+    @pytest.mark.parametrize("sc", ["setup_timeout", "finalize_timeout", "scoring_timeout"])
+    def test_infra_timeouts_marked_rollout_failed_even_when_trace_ok(self, sc: str) -> None:
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        ep = self._make_ep(stop_condition=sc, ok=True, rewards={})
+        group = convert_episodes_to_trajectory_group([ep])
+        assert group.metrics_G[0]["rollout_failed"] == 1.0
+        assert group.trajectories_G[0].transitions[0].ac.tokens == []
+
+    def test_agent_timeout_and_max_tokens_exceeded_preserve_grade(self) -> None:
+        import verifiers.v1 as vf
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        ep_timeout = self._make_ep(
+            stop_condition="agent_timeout",
+            ok=True,
+            rewards={"reward": vf.Reward(score=0.4)},
+        )
+        ep_max_tok = self._make_ep(
+            stop_condition="max_tokens_exceeded",
+            ok=True,
+            rewards={"reward": vf.Reward(score=0.5)},
+        )
+        group = convert_episodes_to_trajectory_group([ep_timeout, ep_max_tok])
+        assert group.final_rewards_G == [pytest.approx(0.4), pytest.approx(0.5)]
+        assert all("rollout_failed" not in m for m in group.metrics_G)
+        assert group.trajectories_G[0].stop_reason == "timeout"
+        assert group.trajectories_G[1].stop_reason == "max_tokens"
+
+    @pytest.mark.parametrize("err_type", ["SandboxError", "TaskError", "HarnessError"])
+    def test_overflow_followed_by_infra_error_is_marked_rollout_failed(self, err_type: str) -> None:
+        """If Rollout.close() hits SandboxError/TaskError after prompt_too_long,
+        stop_condition stays prompt_too_long (override=False) — must NOT swallow as 0.0!"""
+        from verifiers.v1.trace import Error
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        ep = self._make_ep(
+            stop_condition="prompt_too_long",
+            ok=False,
+            rewards={},
+            errors=[Error(type=err_type, message="container died during scoring")],
+        )
+        group = convert_episodes_to_trajectory_group([ep])
+        assert group.metrics_G[0]["rollout_failed"] == 1.0
+        assert group.trajectories_G[0].transitions[0].ac.tokens == []
+
+    def test_overflow_with_provider_error_only_stays_trainable(self) -> None:
+        from verifiers.v1.trace import Error
+
+        from tinker_cookbook.recipes.verifiers_rl.verifiers_env import (
+            convert_episodes_to_trajectory_group,
+        )
+
+        ep = self._make_ep(
+            stop_condition="prompt_too_long",
+            ok=False,
+            rewards={},
+            errors=[Error(type="ProviderError", message="context_length_exceeded", status_code=400)],
+        )
+        group = convert_episodes_to_trajectory_group([ep])
+        assert group.final_rewards_G == [0.0]
+        assert "rollout_failed" not in group.metrics_G[0]
+        assert group.trajectories_G[0].stop_reason == "context_overflow"
+        assert group.trajectories_G[0].transitions[0].ac.tokens == [4, 5]

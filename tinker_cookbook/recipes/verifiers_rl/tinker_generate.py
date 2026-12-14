@@ -14,6 +14,7 @@ The server binds a random loopback port; ``train_client_config()`` returns the
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
@@ -38,6 +39,26 @@ and Tinker returns no routed experts, so none of them changes the sampled distri
 _NEUTRAL_KEYS = {"min_p": 0.0}
 """Keys Tinker cannot apply, accepted only at the value that leaves sampling unchanged.
 The verifiers train client sends ``min_p=0.0`` on every turn."""
+_SUPERSEDED_CLIENT_PHRASES = (
+    "superseded by full-ft weight update",
+    "no longer active on the engine",
+    "base model sampling is unavailable after full-ft weights updated",
+    "targets stale full-ft weights",
+    "the engine aborted this sample; resubmit the request",
+)
+_MAX_SUPERSEDED_RETRIES = 3
+_SUPERSEDED_WAIT_TIMEOUT_S = 60.0
+
+
+def _is_superseded_client_error(exc: Exception) -> bool:
+    """Return True if ``exc`` indicates a superseded or engine-aborted Full-FT sample."""
+    if not (
+        getattr(exc, "status_code", None) == 400
+        or isinstance(exc, tinker.RequestFailedError)
+    ):
+        return False
+    msg_low = str(exc).lower()
+    return any(phrase in msg_low for phrase in _SUPERSEDED_CLIENT_PHRASES)
 
 
 class TinkerGenerateServer:
@@ -48,17 +69,61 @@ class TinkerGenerateServer:
     rebuilding the verifiers client stack that connects to it.
     """
 
-    def __init__(self, sampling_client: tinker.SamplingClient | None = None) -> None:
+    def __init__(
+        self,
+        sampling_client: tinker.SamplingClient | None = None,
+        *,
+        model_name: str | None = None,
+        max_model_len: int | None = None,
+        superseded_wait_timeout_s: float = _SUPERSEDED_WAIT_TIMEOUT_S,
+    ) -> None:
         self._sampling_client = sampling_client
+        self._client_version: int = -1
+        self._client_updated: asyncio.Event = asyncio.Event()
+        self._superseded_wait_timeout_s = float(superseded_wait_timeout_s)
+        self._model_name = model_name
+        self._max_model_len = int(max_model_len) if max_model_len is not None and max_model_len > 0 else None
         self._runner: web.AppRunner | None = None
         self._seed_turns: dict[int, int] = {}
         self.base_url = ""
 
-    def set_sampling_client(self, sampling_client: tinker.SamplingClient) -> None:
-        """Point the endpoint at a new policy checkpoint."""
-        if sampling_client is not self._sampling_client:
+    @property
+    def client_version(self) -> int:
+        """Monotonic policy version last installed via ``set_sampling_client(..., version=...)``."""
+        return self._client_version
+
+    def set_sampling_client(
+        self,
+        sampling_client: tinker.SamplingClient,
+        *,
+        version: int | None = None,
+    ) -> None:
+        """Point the endpoint at a new policy checkpoint.
+
+        When ``version`` is provided, updates are monotonic: an older
+        ``version < self._client_version`` is ignored so async rollout workers
+        cannot downgrade the active Full-FT sampler. Swapping and setting
+        ``_client_updated`` synchronously wakes any in-flight turns waiting for
+        a Full-FT weight transition.
+        """
+        if version is None:
+            if self._client_version >= 0:
+                raise ValueError(
+                    f"set_sampling_client(version=None) cannot overwrite versioned sampler "
+                    f"(current version={self._client_version}); pass an explicit monotonic version"
+                )
+        elif version < self._client_version:
+            return
+        client_changed = sampling_client is not self._sampling_client
+        if client_changed:
             self._seed_turns.clear()
         self._sampling_client = sampling_client
+        if version is not None:
+            self._client_version = version
+        if client_changed:
+            old_event = self._client_updated
+            self._client_updated = asyncio.Event()
+            old_event.set()
 
     async def start(self) -> None:
         app = web.Application(client_max_size=256 * 1024 * 1024)
@@ -76,6 +141,7 @@ class TinkerGenerateServer:
         logger.info("Tinker generate endpoint listening on %s", self.base_url)
 
     async def stop(self) -> None:
+        self._client_updated.set()
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -89,22 +155,35 @@ class TinkerGenerateServer:
         await self.stop()
 
     def train_client_config(
-        self, renderer_model_name: str, *, tokenizer_path: str | None = None
+        self,
+        renderer_model_name: str,
+        *,
+        tokenizer_path: str | None = None,
+        thinking_retention: str | None = None,
     ) -> vf.TrainClientConfig:
         """The verifiers client config that samples through this endpoint.
 
         ``renderer_model_name`` identifies the base model for renderer selection.
         ``tokenizer_path`` can point to a local copy of that model's tokenizer.
+        ``thinking_retention`` (e.g. ``"all"`` for interleaved multi-turn thinking
+        harnesses that return observations as user messages) overrides the
+        renderer config's thinking retention when supported.
         """
         if not self.base_url:
             raise RuntimeError("server is not running; call start() first")
         renderer = None
-        if tokenizer_path:
+        if tokenizer_path or thinking_retention:
             from renderers import config_from_name
             from renderers.base import MODEL_RENDERER_MAP
 
             # Auto-selection normally looks up the model ID in tokenizer.name_or_path.
             renderer = config_from_name(MODEL_RENDERER_MAP.get(renderer_model_name, "auto"))
+            if (
+                thinking_retention
+                and renderer is not None
+                and "thinking_retention" in type(renderer).model_fields
+            ):
+                renderer = renderer.model_copy(update={"thinking_retention": thinking_retention})
         return vf.TrainClientConfig.model_validate(
             {
                 "base_url": self.base_url,
@@ -118,11 +197,20 @@ class TinkerGenerateServer:
         )
 
     async def _handle_models(self, request: web.Request) -> web.Response:
-        # Served so the train client's max_model_len discovery gets a clean
-        # answer. No `max_model_len` is advertised (Tinker does not expose
-        # one), so the client-side overflow pre-flight stays disabled and
-        # overlong prompts surface as engine errors instead.
         del request
+        if self._max_model_len is not None and self._model_name:
+            return web.json_response(
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self._model_name,
+                            "object": "model",
+                            "max_model_len": self._max_model_len,
+                        }
+                    ],
+                }
+            )
         return web.json_response({"object": "list", "data": []})
 
     async def _handle_generate(self, request: web.Request) -> web.Response:
@@ -175,18 +263,94 @@ class TinkerGenerateServer:
             seed=effective_seed,
             stop=[int(t) for t in stop] if stop else None,
         )
-        try:
-            result = await self._sampling_client.sample_async(
-                prompt=tinker.ModelInput.from_ints([int(t) for t in token_ids]),
-                num_samples=1,
-                sampling_params=params,
+        if self._max_model_len is not None and len(token_ids) >= self._max_model_len:
+            return web.json_response(
+                {
+                    "error": {
+                        "message": (
+                            f"This model's maximum context length is {self._max_model_len} tokens. "
+                            f"However, your prompt resulted in {len(token_ids)} tokens."
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                },
+                status=400,
             )
-        except Exception as e:
-            # Surface as a 500 so the verifiers client records a model error on
-            # the trace (and retries per its policy) instead of crashing the
-            # rollout stack.
-            logger.exception("Tinker sampling failed")
-            return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=500)
+        prompt_input = tinker.ModelInput.from_ints([int(t) for t in token_ids])
+        result = None
+        for attempt in range(_MAX_SUPERSEDED_RETRIES):
+            client = self._sampling_client
+            if client is None:
+                return web.json_response(
+                    {"error": "no sampling client attached to the generate endpoint"},
+                    status=503,
+                )
+            try:
+                result = await client.sample_async(
+                    prompt=prompt_input,
+                    num_samples=1,
+                    sampling_params=params,
+                )
+                break
+            except Exception as e:
+                if _is_superseded_client_error(e) and attempt + 1 < _MAX_SUPERSEDED_RETRIES:
+                    if self._sampling_client is client:
+                        ev = self._client_updated
+                        try:
+                            await asyncio.wait_for(
+                                ev.wait(), timeout=self._superseded_wait_timeout_s
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    if self._sampling_client is not client and self._sampling_client is not None:
+                        logger.info(
+                            "Sampling client superseded by full-FT weight update; retrying turn "
+                            "on version %d (attempt %d/%d)",
+                            self._client_version,
+                            attempt + 2,
+                            _MAX_SUPERSEDED_RETRIES,
+                        )
+                        continue
+                # Preserve client 4xx status codes (especially HTTP 400 context-length
+                # overflows from Tinker/Miles) so verifiers/LiteLLM does not retry
+                # unrecoverable prompts as 500s and classifies prompt_too_long cleanly.
+                status_code = getattr(e, "status_code", None)
+                if (
+                    status_code is None
+                    and isinstance(e, tinker.RequestFailedError)
+                    and getattr(e, "category", None) == tinker.types.RequestErrorCategory.User
+                ):
+                    status_code = 400
+                if isinstance(status_code, int) and 400 <= status_code < 500:
+                    logger.warning("Tinker sampling rejected request (HTTP %d): %s", status_code, e)
+                    msg = f"{type(e).__name__}: {e}"
+                    msg_low = msg.lower()
+                    is_ctx_overflow = status_code == 400 and any(
+                        phrase in msg_low
+                        for phrase in (
+                            "prompt is too long",
+                            "maximum context length",
+                            "context_length_exceeded",
+                            "context length exceeded",
+                            "leave no generation budget",
+                        )
+                    )
+                    payload = (
+                        {
+                            "error": {
+                                "message": msg,
+                                "type": "invalid_request_error",
+                                "code": "context_length_exceeded",
+                            }
+                        }
+                        if is_ctx_overflow
+                        else {"error": msg}
+                    )
+                    return web.json_response(payload, status=status_code)
+                logger.exception("Tinker sampling failed")
+                return web.json_response({"error": f"{type(e).__name__}: {e}"}, status=500)
+        assert result is not None
         sequence = result.sequences[0]
         completion_ids = [int(t) for t in sequence.tokens]
         logprobs = sequence.logprobs

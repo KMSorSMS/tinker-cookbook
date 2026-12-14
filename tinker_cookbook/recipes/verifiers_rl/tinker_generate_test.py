@@ -248,3 +248,241 @@ async def test_bridged_second_turn_through_the_train_client(monkeypatch) -> None
     # The second turn is the bridge: the first turn's prompt and completion, then the tail.
     assert second_call["prompt"].to_ints() == [100, 1, 7, 8, 9, 200, 1]
     assert first_call["prompt"].to_ints() == [100, 1]
+
+
+def test_discover_server_max_model_len_reads_nested_tinker_config(monkeypatch) -> None:
+    """Miles /api/v1/server_config nests max_tokens_per_sample under data['tinker']."""
+    import io
+    import json
+    import urllib.request
+
+    from tinker_cookbook.recipes.verifiers_rl.train import _discover_server_max_model_len
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    payload = json.dumps({"schema_version": 1, "tinker": {"max_tokens_per_sample": 40953}}).encode()
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=3: _FakeResp(payload))
+    assert _discover_server_max_model_len("http://127.0.0.1:26917") == 40953
+
+
+@pytest.mark.asyncio
+async def test_tinker_generate_maps_prompt_too_long_to_context_length_exceeded() -> None:
+    """Both pre-flight length checks and upstream HTTP 400 prompt-too-long errors must
+    return OpenAI's canonical code='context_length_exceeded'."""
+    import aiohttp
+
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    class _OverlongSamplingClient:
+        async def sample_async(self, prompt, num_samples, sampling_params):
+            exc = RuntimeError(
+                "Error code: 400 - {'error': 'prompt is too long: 41030 prompt tokens leave no generation budget in the 40953-token context window'}"
+            )
+            exc.status_code = 400  # type: ignore[attr-defined]
+            raise exc
+
+    async with TinkerGenerateServer(
+        _OverlongSamplingClient(), model_name="Qwen/Qwen3-8B", max_model_len=16  # type: ignore[arg-type]
+    ) as server:
+        async with aiohttp.ClientSession() as http:
+            # 1) Pre-flight length overflow (token_ids >= max_model_len)
+            async with http.post(
+                f"{server.base_url.removesuffix('/v1')}/inference/v1/generate",
+                json={"token_ids": list(range(20)), "sampling_params": {"max_tokens": 8}},
+            ) as resp:
+                assert resp.status == 400
+                body = await resp.json()
+                assert body["error"]["code"] == "context_length_exceeded"
+                assert body["error"]["type"] == "invalid_request_error"
+
+            # 2) Upstream Miles 400 prompt-too-long overflow
+            async with http.post(
+                f"{server.base_url.removesuffix('/v1')}/inference/v1/generate",
+                json={"token_ids": [1, 2, 3], "sampling_params": {"max_tokens": 8}},
+            ) as resp:
+                assert resp.status == 400
+                body = await resp.json()
+                assert body["error"]["code"] == "context_length_exceeded"
+                assert body["error"]["type"] == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_train_client_config_applies_thinking_retention() -> None:
+    """Passing thinking_retention='all' configures Qwen3RendererConfig for exact
+    single-branch prefix bridging across user-role observation turns."""
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    async with TinkerGenerateServer(_FakeSamplingClient(), model_name="Qwen/Qwen3-8B") as server:  # type: ignore[arg-type]
+        cfg = server.train_client_config(
+            "Qwen/Qwen3-8B", tokenizer_path="/models/Qwen3-8B", thinking_retention="all"
+        )
+        assert cfg.renderer is not None
+        assert getattr(cfg.renderer, "thinking_retention", None) == "all"
+
+
+@pytest.mark.asyncio
+async def test_tinker_generate_monotonic_version_and_superseded_retry() -> None:
+    """Monotonic version guards prevent older async workers from downgrading the sampler,
+    and HTTP 400 Full-FT superseded-weight errors wait for the new client and retry cleanly."""
+    import asyncio
+
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    class _SupersededClient:
+        def __init__(self, msg: str) -> None:
+            self.msg = msg
+            self.calls = 0
+
+        async def sample_async(self, prompt, num_samples, sampling_params):
+            del prompt, num_samples, sampling_params
+            self.calls += 1
+            exc = RuntimeError(self.msg)
+            exc.status_code = 400  # type: ignore[attr-defined]
+            raise exc
+
+    old_client = _SupersededClient(
+        "sampling session weights (version 0) were superseded by full-FT weight update"
+    )
+    stale_client = _SupersededClient("should never be installed")
+    new_client = _FakeSamplingClient()
+
+    async with TinkerGenerateServer(
+        old_client, model_name="Qwen/Qwen3-8B", superseded_wait_timeout_s=1.0  # type: ignore[arg-type]
+    ) as server:
+        server.set_sampling_client(old_client, version=0)  # type: ignore[arg-type]
+        assert server.client_version == 0
+
+        # Case 1: Request hits superseded 400 BEFORE update arrives -> waits on swapped Event,
+        # wakes up immediately when set_sampling_client(new_client, version=1) runs, retries!
+        async def _publish_soon() -> None:
+            await asyncio.sleep(0.03)
+            server.set_sampling_client(new_client, version=1)  # type: ignore[arg-type]
+
+        pub_task = asyncio.create_task(_publish_soon())
+        status, data = await _post_generate(
+            server, {"model": "tinker", "token_ids": [1, 2], "sampling_params": {}}
+        )
+        await pub_task
+
+        assert status == 200
+        assert data["choices"][0]["token_ids"] == [7, 8, 9]
+        assert old_client.calls == 1
+        assert len(new_client.calls) == 1
+        assert server.client_version == 1
+
+        # Case 2: Monotonic guard rejects older version 0 downgrade!
+        server.set_sampling_client(stale_client, version=0)  # type: ignore[arg-type]
+        assert server.client_version == 1
+        status2, _ = await _post_generate(
+            server, {"model": "tinker", "token_ids": [1, 2], "sampling_params": {}}
+        )
+        assert status2 == 200
+        assert stale_client.calls == 0
+        assert len(new_client.calls) == 2
+
+        # Case 3: Bounded timeout when no newer client arrives -> returns HTTP 400 cleanly
+        stuck_client = _SupersededClient(
+            "sampling session checkpoint 'p0' is no longer active on the engine"
+        )
+        server._superseded_wait_timeout_s = 0.05
+        server.set_sampling_client(stuck_client, version=2)  # type: ignore[arg-type]
+        status3, _ = await _post_generate(
+            server, {"model": "tinker", "token_ids": [1, 2], "sampling_params": {}}
+        )
+        assert status3 == 400
+        assert stuck_client.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("phrase", "category"),
+    [
+        ("sampling session weights (version 0) were superseded by full-FT weight update", "user"),
+        ("sampling session checkpoint 'p0' is no longer active on the engine", "user"),
+        ("base model sampling is unavailable after full-FT weights updated", "user"),
+        ("request targets stale full-FT weights (v0 != v1)", "user"),
+        ("the engine aborted this sample; resubmit the request", "server"),
+    ],
+)
+async def test_tinker_generate_retries_real_request_failed_error_without_status_code(
+    phrase: str, category: str
+) -> None:
+    """Miles async sample failures raise tinker.RequestFailedError (no .status_code)."""
+    import asyncio
+    import tinker
+
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    cat = (
+        tinker.types.RequestErrorCategory.User
+        if category == "user"
+        else tinker.types.RequestErrorCategory.Server
+    )
+
+    class _AsyncFailClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def sample_async(self, prompt, num_samples, sampling_params):
+            del prompt, num_samples, sampling_params
+            self.calls += 1
+            err = tinker.RequestFailedError(phrase, request_id="req-1", category=cat)
+            assert not hasattr(err, "status_code")
+            raise err
+
+    old_c = _AsyncFailClient()
+    new_c = _FakeSamplingClient()
+    async with TinkerGenerateServer(
+        old_c, model_name="Qwen/Qwen3-8B", superseded_wait_timeout_s=1.0  # type: ignore[arg-type]
+    ) as server:
+        server.set_sampling_client(old_c, version=0)  # type: ignore[arg-type]
+
+        async def _swap() -> None:
+            await asyncio.sleep(0.02)
+            server.set_sampling_client(new_c, version=1)  # type: ignore[arg-type]
+
+        t = asyncio.create_task(_swap())
+        status, data = await _post_generate(
+            server, {"model": "tinker", "token_ids": [1, 2], "sampling_params": {}}
+        )
+        await t
+
+        assert status == 200
+        assert data["choices"][0]["token_ids"] == [7, 8, 9]
+        assert old_c.calls == 1
+        assert len(new_c.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tinker_generate_maps_async_user_request_failed_context_overflow_to_400_and_rejects_unversioned_after_versioned() -> None:
+    import tinker
+
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    class _UserOverflowClient:
+        async def sample_async(self, prompt, num_samples, sampling_params):
+            del prompt, num_samples, sampling_params
+            raise tinker.RequestFailedError(
+                "prompt is too long: 41000 tokens leave no generation budget",
+                request_id="req-overflow",
+                category=tinker.types.RequestErrorCategory.User,
+            )
+
+    async with TinkerGenerateServer(
+        _UserOverflowClient(), model_name="Qwen/Qwen3-8B"  # type: ignore[arg-type]
+    ) as server:
+        server.set_sampling_client(_UserOverflowClient(), version=0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="cannot overwrite versioned sampler"):
+            server.set_sampling_client(_FakeSamplingClient())  # type: ignore[arg-type]
+
+        status, body = await _post_generate(
+            server, {"model": "tinker", "token_ids": [1, 2], "sampling_params": {}}
+        )
+        assert status == 400
+        assert body["error"]["code"] == "context_length_exceeded"
+        assert body["error"]["type"] == "invalid_request_error"

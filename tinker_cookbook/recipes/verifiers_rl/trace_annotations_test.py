@@ -129,6 +129,64 @@ class TraceAnnotationsTest(unittest.TestCase):
             self.assertEqual(n1, 2)
             self.assertEqual(n2, 0)
 
+    def test_tracker_cross_step_async_commit_and_pruning(self) -> None:
+        import gc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            tracker = BatchAnnotationTracker(run_dir, max_pending_step_lag=2)
+
+            ep0_a = _make_episode("tr-s0-a", 1.0)
+            tg0_a = _make_traj_group([1.0])
+            ep0_b = _make_episode("tr-s0-b", 0.0)
+            tg0_b = _make_traj_group([1.0, 0.0])
+            ep0_b_2 = _make_episode("tr-s0-b2", 1.0)
+
+            ep1_dropped = _make_episode("tr-dropped", 0.0)
+            tg_dropped = _make_traj_group([0.0])
+
+            ep_aged = _make_episode("tr-aged", 0.0)
+            tg_aged = _make_traj_group([0.0])  # strong ref kept to test step-lag pruning
+
+            tracker.record_group(0, tg0_a, [ep0_a])
+            tracker.record_group(0, tg0_b, [ep0_b_2, ep0_b])
+            tracker.record_group(0, tg_aged, [ep_aged])
+            tracker.record_group(1, tg_dropped, [ep1_dropped])
+
+            # Pending payload must store only trace ID strings, not vf.Episode objects.
+            self.assertEqual(tracker._pending[id(tg0_a)][1], [["tr-s0-a"]])
+
+            # Drop strong ref to tg_dropped and GC it; must be pruned even inside record_group!
+            del tg_dropped
+            gc.collect()
+            tg_ping = _make_traj_group([0.0])
+            tracker.record_group(1, tg_ping, [_make_episode("tr-ping", 0.0)])
+            self.assertEqual(len(tracker._pending), 4)  # tg0_a, tg0_b, tg_aged, tg_ping (tg_dropped gone!)
+            del tg_ping
+            gc.collect()
+
+            # Step 0 commits ONLY tg0_a; tg0_b must survive for a later async step!
+            w0 = tracker.commit_batch(0, [tg0_a], ship_time=10.0)
+            self.assertEqual(w0, 1)
+            self.assertIn(id(tg0_b), tracker._pending)
+            self.assertNotIn(id(tg0_a), tracker._pending)
+            # GC'd dropped group was pruned immediately!
+            self.assertEqual(len(tracker._pending), 2)  # tg0_b + tg_aged
+
+            # Step 2 commits tg0_b (arrived at step 0, trained 2 steps later at step 2!)
+            w2 = tracker.commit_batch(2, [tg0_b], ship_time=20.0)
+            self.assertEqual(w2, 2)
+            index_path = (
+                run_dir / "monitors" / "file" / "traces" / "annotations" / "cookbook.index.jsonl"
+            )
+            rows = [json.loads(l) for l in index_path.read_text().splitlines()]
+            ship_steps = {r["trace_id"]: r["info"]["ship"]["step"] for r in rows}
+            self.assertEqual(ship_steps, {"tr-s0-a": 0, "tr-s0-b2": 2, "tr-s0-b": 2})
+
+            # Step 3 exceeds max_pending_step_lag=2 for step-0 tg_aged -> pruned!
+            tracker.commit_batch(3, [], ship_time=30.0)
+            self.assertNotIn(id(tg_aged), tracker._pending)
+
 
 if __name__ == "__main__":
     unittest.main()
