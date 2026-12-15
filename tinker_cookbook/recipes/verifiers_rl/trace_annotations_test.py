@@ -190,3 +190,30 @@ class TraceAnnotationsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_append_step_annotations_consecutive_batches_preserve_seek_offsets_and_flush_order(
+    tmp_path: Path,
+) -> None:
+    w1 = append_step_annotations(
+        tmp_path, step=0, entries=[("tr-0", 0.25), ("tr-1", -0.25)], ship_time=100.0
+    )
+    w2 = append_step_annotations(
+        tmp_path, step=1, entries=[("tr-2", 0.5), ("tr-3", -0.5)], ship_time=200.0
+    )
+    assert w1 == 2 and w2 == 2
+
+    base = tmp_path / "monitors" / "file" / "traces" / "annotations"
+    chunk_path = base / "cookbook" / "00000.jsonl"
+    index_path = base / "cookbook.index.jsonl"
+    index_rows = [json.loads(ln) for ln in index_path.read_text().splitlines()]
+    assert [r["trace_id"] for r in index_rows] == ["tr-0", "tr-1", "tr-2", "tr-3"]
+    assert index_rows[2]["offset"] > 0
+
+    with chunk_path.open("rb") as f:
+        for row in index_rows:
+            f.seek(row["offset"])
+            rec = json.loads(f.readline())
+            assert rec["trace_id"] == row["trace_id"]
+            assert rec["info"]["ship"]["step"] == row["info"]["ship"]["step"]
+

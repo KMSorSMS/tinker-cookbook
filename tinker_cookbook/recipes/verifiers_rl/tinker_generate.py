@@ -129,7 +129,7 @@ class TinkerGenerateServer:
         app = web.Application(client_max_size=256 * 1024 * 1024)
         app.router.add_post("/inference/v1/generate", self._handle_generate)
         app.router.add_get("/v1/models", self._handle_models)
-        self._runner = web.AppRunner(app)
+        self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
         await site.start()

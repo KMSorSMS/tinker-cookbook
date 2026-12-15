@@ -11,7 +11,8 @@ from typing import Any, cast
 import chz
 import verifiers.v1 as vf
 from tinker.types import LossFnType
-from verifiers.v1.utils.trace_store import append_episode
+from verifiers.v1.utils.aio import run_shielded
+from verifiers.v1.utils.trace_store import EpisodeWriter
 
 from tinker_cookbook import checkpoint_utils, cli_utils
 from tinker_cookbook.completers import TinkerTokenCompleter, TokenCompleter
@@ -302,7 +303,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     # harness program plus a sampling stream).
     rollout_semaphore = asyncio.Semaphore(cli_config.max_concurrent_rollouts)
     trace_dir = Path(log_path)
-    write_lock = asyncio.Lock()
+    trace_writer = EpisodeWriter(trace_dir, maxsize=256)
     annotation_tracker = BatchAnnotationTracker(
         trace_dir,
         drop_failed_trajectories=cli_config.drop_failed_trajectories,
@@ -358,7 +359,7 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
 
         async def save_episode(episode: vf.Episode) -> None:
             stamp_episode_arrival(episode, step=step, kind="train", group_id=group_id)
-            await append_episode(trace_dir, episode, write_lock)
+            await run_shielded(trace_writer.enqueue(episode))
 
         slots = vf_builder.vf_env.slots(vf_builder.task, cli_config.group_size)
         slot_tasks = [
@@ -400,13 +401,22 @@ async def cli_main(cli_config: CLIConfig, env: vf.Env | None):
     # no effect on calls made inside tinker_cookbook.rl.rollouts.)
     rollouts.do_group_rollout = verifiers_do_group_rollout
 
-    async with generate_server, vf_env.serving():
-        await train.main(
-            config,
-            on_sampling_client_update=lambda client, step: generate_server.set_sampling_client(
-                client, version=step
-            ),
-        )
+    try:
+        async with generate_server, vf_env.serving(), trace_writer:
+            await train.main(
+                config,
+                on_sampling_client_update=lambda client, step: generate_server.set_sampling_client(
+                    client, version=step
+                ),
+            )
+    finally:
+        if trace_writer.failed_writes:
+            logger.warning(
+                "EpisodeWriter encountered %d failed write(s) to %s/traces.jsonl (last_error=%r)",
+                trace_writer.failed_writes,
+                trace_dir,
+                trace_writer.last_error,
+            )
 
 
 if __name__ == "__main__":

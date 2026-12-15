@@ -1261,3 +1261,384 @@ async def test_async_eval_every_fires_on_final_end_batch(
     )
     # Must have evaluated BOTH initial step 0 AND final step 2 == end_batch!
     assert eval_steps_seen == [0, 2]
+
+@pytest.mark.asyncio
+async def test_save_checkpoint_async_offloads_record_write_off_event_loop(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tinker_cookbook import checkpoint_utils
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowStore:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+
+        def write_checkpoint(self, record: dict) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+            self.records.append(record)
+
+    fake_future = MagicMock()
+    fake_result = MagicMock(path="tinker://sess/weights/000010")
+    fake_future.result_async = AsyncMock(return_value=fake_result)
+    fake_client = MagicMock()
+    fake_client.save_state_async = AsyncMock(return_value=fake_future)
+
+    store = _SlowStore()
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        save_task = asyncio.create_task(
+            checkpoint_utils.save_checkpoint_async(
+                fake_client,
+                name="000010",
+                log_path=str(tmp_path),
+                loop_state={"batch": 10},
+                kind="state",
+                store=store,  # type: ignore[arg-type]
+            )
+        )
+        await asyncio.to_thread(started.wait, 5.0)
+        await asyncio.sleep(0.10)
+        ticks_during_write = ticks
+        release.set()
+        await save_task
+    finally:
+        done.set()
+        await tick_task
+
+    assert ticks_during_write >= 4
+    assert len(store.records) == 1
+    assert store.records[0]["name"] == "000010"
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_manager_rolling_and_file_fallback_offload_off_event_loop(
+    tmp_path: Path,
+) -> None:
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tinker_cookbook import checkpoint_utils
+
+    # 1. store=None fallback writes checkpoints.jsonl via asyncio.to_thread
+    fake_future = MagicMock()
+    fake_future.result_async = AsyncMock(return_value=MagicMock(path="tinker://sess/weights/000020"))
+    fake_client = MagicMock()
+    fake_client.save_state_async = AsyncMock(return_value=fake_future)
+
+    await checkpoint_utils.save_checkpoint_async(
+        fake_client,
+        name="000020",
+        log_path=str(tmp_path),
+        loop_state={"batch": 20},
+        kind="state",
+        store=None,
+    )
+    rows = [json.loads(ln) for ln in (tmp_path / "checkpoints.jsonl").read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["name"] == "000020"
+
+    # 2. CheckpointManager._finish_rolling_save_async also offloads record append
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowStore:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+
+        def write_checkpoint(self, record: dict) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+            self.records.append(record)
+
+    slow_store = _SlowStore()
+    mgr = checkpoint_utils.CheckpointManager(
+        training_client=fake_client,
+        service_client=MagicMock(),
+        log_path=str(tmp_path),
+        save_every=20,
+        rolling_save_every=10,
+        store=slow_store,  # type: ignore[arg-type]
+    )
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        task = asyncio.create_task(
+            mgr._finish_rolling_save_async("000010", fake_future, {"batch": 10})
+        )
+        await asyncio.to_thread(started.wait, 5.0)
+        await asyncio.sleep(0.08)
+        ticks_during = ticks
+        release.set()
+        await task
+    finally:
+        done.set()
+        await tick_task
+
+    assert ticks_during >= 3
+    assert len(slow_store.records) == 1 and slow_store.records[0]["rolling"] is True
+
+
+def test_fsspec_storage_and_multiplex_logger_thread_safety() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tinker_cookbook.stores.storage import FsspecStorage
+    from tinker_cookbook.utils.ml_log import Logger, MultiplexLogger
+
+    # In-memory fake fsspec filesystem
+    class _MemFS:
+        protocol = "mem"
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._files: dict[str, bytes] = {}
+
+        def mkdirs(self, path: str, exist_ok: bool = True) -> None:
+            return
+
+        def cat_file(self, path: str) -> bytes:
+            with self._lock:
+                if path not in self._files:
+                    raise FileNotFoundError(path)
+                return self._files[path]
+
+        def pipe_file(self, path: str, data: bytes) -> None:
+            with self._lock:
+                self._files[path] = data
+
+        def exists(self, path: str) -> bool:
+            with self._lock:
+                return path in self._files
+
+        def rm_file(self, path: str) -> None:
+            with self._lock:
+                self._files.pop(path, None)
+
+    storage = FsspecStorage(_MemFS(), root="run")
+    try:
+        def worker(idx: int) -> None:
+            for j in range(25):
+                storage.append("metrics.jsonl", f"{idx}:{j}\n".encode())
+                if j % 5 == 0:
+                    storage.flush()
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(worker, i) for i in range(6)]
+            for f in futs:
+                f.result()
+        storage.flush()
+        lines = storage.read("metrics.jsonl").decode().splitlines()
+        assert len(lines) == 150
+    finally:
+        storage.close()
+
+    # Verify MultiplexLogger serializes concurrent log_metrics calls
+    in_flight = 0
+    overlap = False
+
+    class _CheckingLogger(Logger):
+        def log_hparams(self, config) -> None:
+            return
+
+        def log_metrics(self, metrics, step=None) -> None:
+            nonlocal in_flight, overlap
+            in_flight += 1
+            if in_flight > 1:
+                overlap = True
+            import time
+
+            time.sleep(0.005)
+            in_flight -= 1
+
+    mux = MultiplexLogger([_CheckingLogger()])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(mux.log_metrics, {"x": i}, i) for i in range(20)]
+        for f in futs:
+            f.result()
+    assert not overlap
+
+
+@pytest.mark.asyncio
+async def test_aget_logtree_scope_offloads_persistence_off_event_loop(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from tinker_cookbook.rl.train import _aget_logtree_scope
+    from tinker_cookbook.utils import logtree
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class _SlowStore:
+        def __init__(self) -> None:
+            self.written: list[tuple[int, str]] = []
+
+        def write_logtree(self, iteration: int, data: dict, base_name: str = "train") -> None:
+            started.set()
+            release.wait(timeout=5.0)
+            self.written.append((iteration, base_name))
+
+    store = _SlowStore()
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        async def _run_scope() -> None:
+            async with _aget_logtree_scope(
+                output_dir=tmp_path / "iter0",
+                num_groups_to_log=1,
+                f_name="eval_test",
+                scope_name="Eval 0",
+                iteration=0,
+                store=store,  # type: ignore[arg-type]
+            ):
+                logtree.log_text("hello eval")
+
+        task = asyncio.create_task(_run_scope())
+        await asyncio.to_thread(started.wait, 5.0)
+        await asyncio.sleep(0.08)
+        ticks_during = ticks
+        release.set()
+        await task
+    finally:
+        done.set()
+        await tick_task
+
+    assert ticks_during >= 3
+    assert (tmp_path / "iter0" / "eval_test.html").is_file()
+    assert store.written == [(0, "eval_test")]
+
+
+@pytest.mark.asyncio
+async def test_async_training_step_end_io_offloads_and_preserves_contextvar_and_error_counter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    from contextvars import ContextVar
+
+    from tinker_cookbook.rl.rollouts import RolloutErrorCounter
+
+    marker_ctx: ContextVar[str | None] = ContextVar("marker_ctx", default=None)
+    token = marker_ctx.set("propagated-tracker")
+    main_tid = threading.get_ident()
+    seen_on_batch_tid: list[int] = []
+    seen_ctx_val: list[str | None] = []
+    seen_log_tid: list[int] = []
+    io_started = threading.Event()
+    io_release = threading.Event()
+
+    class _SlowBatchDataset(_ListDataset):
+        def on_batch_complete(self, batch_idx, builders, trajectory_groups) -> None:
+            seen_on_batch_tid.append(threading.get_ident())
+            seen_ctx_val.append(marker_ctx.get())
+            super().on_batch_complete(batch_idx, builders, trajectory_groups)
+
+    class _SlowLogger(_RecordingLogger):
+        def log_metrics(self, metrics, step=None) -> None:
+            seen_log_tid.append(threading.get_ident())
+            if step == 0:
+                io_started.set()
+                io_release.wait(timeout=5.0)
+            super().log_metrics(metrics, step=step)
+
+    ds = _SlowBatchDataset([[f"t{i}"] for i in range(6)])
+    error_counter = RolloutErrorCounter()
+
+    async def _fake_rollout(sampling_client, builder, **kwargs):
+        del sampling_client, kwargs
+        await asyncio.sleep(0.005)
+        return _make_tg([1.0, 0.0], failed_flags=[False, True])
+
+    async def _fake_train_step(
+        config, i_batch, training_client, checkpoint_mgr, kl_ref, tokenizer, builders, groups, **kw
+    ):
+        del config, training_client, checkpoint_mgr, kl_ref, tokenizer, builders, groups
+        return kw.get("current_sampling_client"), {"optim/grad_norm": 0.1}
+
+    monkeypatch.setattr(train_mod, "do_group_rollout_and_filter_constant_reward", _fake_rollout)
+    monkeypatch.setattr(train_mod, "do_train_step_and_get_sampling_client", _fake_train_step)
+
+    cfg = _make_async_config(
+        tmp_path,
+        async_config=AsyncConfig(
+            max_steps_off_policy=2, groups_per_batch=1, max_inflight_groups=4
+        ),
+    )
+    rec_logger = _SlowLogger()
+    ticks = 0
+    done = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while not done.is_set():
+            ticks += 1
+            # Continuously mutate error_counter on event loop while worker thread logs metrics.
+            error_counter._counts[f"dyn_err_{ticks % 7}"] = ticks
+            await asyncio.sleep(0.01)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        train_task = asyncio.create_task(
+            do_async_training(
+                start_batch=0,
+                end_batch=1,
+                num_batches=1,
+                config=cfg,
+                training_client=_FakeTrainingClient(),  # type: ignore[arg-type]
+                kl_reference_client=None,
+                evaluators=[],
+                dataset=ds,
+                ml_logger=rec_logger,  # type: ignore[arg-type]
+                tokenizer=None,  # type: ignore[arg-type]
+                error_counter=error_counter,
+                checkpoint_mgr=_RecordingCkptMgr(),  # type: ignore[arg-type]
+            )
+        )
+        await asyncio.to_thread(io_started.wait, 5.0)
+        t0_ticks = ticks
+        await asyncio.sleep(0.08)
+        ticks_during_log = ticks - t0_ticks
+        io_release.set()
+        await asyncio.wait_for(train_task, timeout=5.0)
+    finally:
+        done.set()
+        await tick_task
+        marker_ctx.reset(token)
+
+    assert ticks_during_log >= 3
+    assert seen_on_batch_tid and seen_on_batch_tid[0] != main_tid
+    assert seen_log_tid and seen_log_tid[0] != main_tid
+    assert seen_ctx_val == ["propagated-tracker"]
+

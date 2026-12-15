@@ -13,10 +13,10 @@ import re
 import time
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
 from concurrent.futures import Executor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import AsyncIterator, TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from tinker_cookbook.stores.training_store import TrainingRunStore
@@ -211,6 +211,19 @@ _LOGTREE_EXPLANATION = (
 )
 
 
+def _persist_logtree_outputs(
+    logtree_trace: logtree.Trace,
+    html_path: Path,
+    iteration: int,
+    f_name: str,
+    store: TrainingRunStore | None,
+) -> None:
+    logtree_trace.path = html_path
+    logtree._write_trace(logtree_trace)
+    if store is not None:
+        store.write_logtree(iteration, logtree_trace.to_dict(), base_name=f_name)
+
+
 @contextmanager
 def _get_logtree_scope(
     output_dir: Path | None,
@@ -239,6 +252,33 @@ def _get_logtree_scope(
     finally:
         if logtree_trace is not None and store is not None:
             store.write_logtree(iteration, logtree_trace.to_dict(), base_name=f_name)
+
+
+@asynccontextmanager
+async def _aget_logtree_scope(
+    output_dir: Path | None,
+    num_groups_to_log: int,
+    f_name: str,
+    scope_name: str,
+    iteration: int,
+    store: TrainingRunStore | None,
+) -> AsyncIterator[None]:
+    """Async logtree scope that offloads HTML and JSON persistence off the event loop."""
+    if output_dir is None or num_groups_to_log <= 0:
+        yield
+        return
+
+    html_path = output_dir / f"{f_name}.html"
+    logtree_trace: logtree.Trace | None = None
+    try:
+        with logtree.init_trace(scope_name, path=None) as logtree_trace:
+            logtree.log_text(_LOGTREE_EXPLANATION)
+            yield
+    finally:
+        if logtree_trace is not None:
+            await asyncio.to_thread(
+                _persist_logtree_outputs, logtree_trace, html_path, iteration, f_name, store
+            )
 
 
 def _select_representative_inds(scores: list[float], num_inds: int) -> list[int]:
@@ -1078,7 +1118,7 @@ async def run_single_evaluation(
     ev_name = _get_evaluator_name(evaluator)
     eval_base_name = f"eval_{evaluator_label}"
     iter_dir = iteration_dir(config.log_path, i_batch)
-    with _get_logtree_scope(
+    async with _aget_logtree_scope(
         output_dir=iter_dir,
         num_groups_to_log=config.num_groups_to_log,
         f_name=eval_base_name,
@@ -1825,6 +1865,8 @@ async def do_async_training(
             # before compute_post_kl.)
             skipped_zero_adv = bool(train_step_metrics.get("optim/skipped_zero_adv"))
             sampling_client_step = i_batch + 1
+            partial_batch_entries.clear()
+            last_completed_batch = i_batch + 1
 
             step_lr = effective_learning_rate(config.learning_rate, i_batch, config.lr_warmup_steps)
             metrics: dict[str, Any] = {
@@ -1859,7 +1901,8 @@ async def do_async_training(
                 else None
             )
 
-            _maybe_export_rollout_summary_jsonl(
+            await asyncio.to_thread(
+                _maybe_export_rollout_summary_jsonl,
                 config=config,
                 base_name="train",
                 split="train",
@@ -1876,16 +1919,14 @@ async def do_async_training(
             )
 
             if skipped_zero_adv:
-                dataset.on_batch_complete(i_batch, [], [])
+                await asyncio.to_thread(dataset.on_batch_complete, i_batch, [], [])
             else:
-                dataset.on_batch_complete(
+                await asyncio.to_thread(
+                    dataset.on_batch_complete,
                     i_batch,
                     [g.env_group_builder for g in selected_wrapped],
                     [g.trajectory_group for g in selected_wrapped],
                 )
-
-            partial_batch_entries.clear()
-            last_completed_batch = i_batch + 1
 
             # Skip rolling save on final batch since main() immediately saves final checkpoint.
             if (i_batch + 1) < end_batch:
@@ -1894,16 +1935,21 @@ async def do_async_training(
                     step=i_batch + 1, loop_state=rolling_loop_state
                 )
 
+            # Snapshot RolloutErrorCounter on the event loop (its documented
+            # single-thread invariant) before offloading disk I/O to a worker thread.
+            if error_counter is not None:
+                metrics.update(error_counter.get_metrics())
             now_ts = time.monotonic()
             step_wall_s = max(now_ts - prev_step_ts, 1e-9)
             prev_step_ts = now_ts
-            _finalize_iteration_logging(
+            await asyncio.to_thread(
+                _finalize_iteration_logging,
                 config=config,
                 i_batch=i_batch,
                 metrics=metrics,
                 window=window,
                 ml_logger=ml_logger,
-                error_counter=error_counter,
+                error_counter=None,
                 sampling_action_tokens=sampling_action_tokens,
                 step_wall_s=step_wall_s,
             )
@@ -1948,7 +1994,7 @@ async def do_async_training(
                 )
                 metrics.update(eval_metrics)
             metrics.update(window.get_timing_metrics())
-            ml_logger.log_metrics(metrics, step=eval_step)
+            await asyncio.to_thread(ml_logger.log_metrics, metrics, step=eval_step)
         logger.info("[evaluation_loop] Terminated")
 
     dataloader_task = asyncio.create_task(dataloader_loop(), name="dataloader_loop")

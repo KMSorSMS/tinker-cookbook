@@ -1,10 +1,13 @@
 """Simplified logging utilities for tinker-cookbook."""
 
+import collections
+import copy
 import json
 import logging
 import os
 import shlex
 import sys
+import threading
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
@@ -476,34 +479,40 @@ class MultiplexLogger(Logger):
 
     def __init__(self, loggers: list[Logger]):
         self.loggers = loggers
+        self._lock = threading.RLock()
 
     def log_hparams(self, config: Any) -> None:
         """Forward log_hparams to all child loggers."""
-        for logger in self.loggers:
-            logger.log_hparams(config)
+        with self._lock:
+            for logger in self.loggers:
+                logger.log_hparams(config)
 
     def log_metrics(self, metrics: dict[str, Any], step: int | None = None) -> None:
         """Forward log_metrics to all child loggers."""
-        for logger in self.loggers:
-            logger.log_metrics(metrics, step)
+        with self._lock:
+            for logger in self.loggers:
+                logger.log_metrics(metrics, step)
 
     def log_long_text(self, key: str, text: str) -> None:
         """Forward log_long_text to all child loggers."""
-        for logger in self.loggers:
-            if hasattr(logger, "log_long_text"):
-                logger.log_long_text(key, text)
+        with self._lock:
+            for logger in self.loggers:
+                if hasattr(logger, "log_long_text"):
+                    logger.log_long_text(key, text)
 
     def close(self) -> None:
         """Close all child loggers."""
-        for logger in self.loggers:
-            if hasattr(logger, "close"):
-                logger.close()
+        with self._lock:
+            for logger in self.loggers:
+                if hasattr(logger, "close"):
+                    logger.close()
 
     def sync(self) -> None:
         """Sync all child loggers."""
-        for logger in self.loggers:
-            if hasattr(logger, "sync"):
-                logger.sync()
+        with self._lock:
+            for logger in self.loggers:
+                if hasattr(logger, "sync"):
+                    logger.sync()
 
     def get_logger_url(self) -> str | None:
         """Get the first URL returned by the child loggers."""
@@ -626,6 +635,200 @@ def _get_command_line_invocation() -> str:
     return shlex.join(sys.argv)
 
 
+_ASYNC_LOG_QUEUE_MAXSIZE = 10_000
+
+
+class _AsyncFileHandler(logging.Handler):
+    """Non-blocking file logging handler backed by a dedicated daemon worker thread.
+
+    Offloads ``FileHandler`` I/O off caller / asyncio event-loop threads so
+    shared-filesystem stalls (e.g. NFS checkpoint flushes) never freeze the
+    process, while preserving ``flush()`` barrier and ``close()`` durability.
+    Only regular ``LogRecord`` items count toward ``maxsize``; control state
+    (shutdown flag, flush barriers, and the final drop summary) is never blocked.
+    """
+
+    _body_formatter = logging.Formatter("%(message)s")
+
+    def __init__(
+        self, file_handler: logging.Handler, maxsize: int = _ASYNC_LOG_QUEUE_MAXSIZE
+    ) -> None:
+        super().__init__()
+        self._maxsize = maxsize
+        self._file_handler = file_handler
+        self._cond = threading.Condition()
+        self._items: collections.deque[Any] = collections.deque()
+        self._record_count = 0
+        self._dropped = 0
+        self._stopping = False
+        self._closed = False
+        self._thread: threading.Thread | None = None
+        try:
+            self._start_worker()
+        except BaseException:
+            self._closed = True
+            self._stopping = True
+            self._file_handler.close()
+            raise
+
+    def _start_worker(self) -> None:
+        thread = threading.Thread(
+            target=self._worker,
+            name="ml-log-file-writer",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _at_fork_reinit(self) -> None:
+        super()._at_fork_reinit()
+        self._cond = threading.Condition()
+        self._items = collections.deque()
+        self._record_count = 0
+        self._dropped = 0
+        self._thread = None  # Lazily started on first emit() in child.
+
+    def setFormatter(self, fmt: logging.Formatter | None) -> None:
+        self._file_handler.setFormatter(fmt)
+
+    def _prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        msg = self._body_formatter.format(record)
+        copied = copy.copy(record)
+        copied.message = msg
+        copied.msg = msg
+        copied.args = None
+        copied.exc_info = None
+        copied.exc_text = None
+        copied.stack_info = None
+        return copied
+
+    def _make_drop_record(self, dropped: int) -> logging.LogRecord:
+        return self._prepare(
+            logging.LogRecord(
+                name=__name__,
+                level=logging.WARNING,
+                pathname=__file__,
+                lineno=0,
+                msg="Dropped %d log records because async log queue was full",
+                args=(dropped,),
+                exc_info=None,
+            )
+        )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._closed:
+            return
+        if self._thread is None:
+            self._start_worker()
+        try:
+            prepared = self._prepare(record)
+        except Exception:
+            self.handleError(record)
+            return
+        with self._cond:
+            if self._stopping:
+                return
+            if self._record_count >= self._maxsize:
+                self._dropped += 1
+                return
+            if self._dropped:
+                self._items.append(self._make_drop_record(self._dropped))
+                self._record_count += 1
+                self._dropped = 0
+                if self._record_count >= self._maxsize:
+                    self._dropped += 1
+                    self._cond.notify()
+                    return
+            self._items.append(prepared)
+            self._record_count += 1
+            self._cond.notify()
+
+    def _worker(self) -> None:
+        cond = self._cond
+        items = self._items
+        try:
+            while True:
+                with cond:
+                    while not items and not self._stopping:
+                        cond.wait()
+                    if not items:
+                        break
+                    item = items.popleft()
+                    if isinstance(item, logging.LogRecord):
+                        self._record_count -= 1
+                if isinstance(item, threading.Event):
+                    try:
+                        self._file_handler.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        item.set()
+                    continue
+                try:
+                    self._file_handler.handle(item)
+                except Exception:
+                    try:
+                        self._file_handler.handleError(item)
+                    except Exception:
+                        pass
+        finally:
+            with cond:
+                while items:
+                    item = items.popleft()
+                    if isinstance(item, threading.Event):
+                        item.set()
+                    elif isinstance(item, logging.LogRecord):
+                        self._record_count -= 1
+
+    def flush(self) -> None:
+        done = threading.Event()
+        self.acquire()
+        try:
+            thread = self._thread
+            if self._closed or thread is None or not thread.is_alive():
+                return
+            if thread is threading.current_thread():
+                self._file_handler.flush()
+                return
+            with self._cond:
+                if self._stopping:
+                    return
+                self._items.append(done)
+                self._cond.notify()
+        finally:
+            self.release()
+        while not done.wait(timeout=0.05):
+            if not thread.is_alive():
+                break
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            thread = self._thread
+            if not self._closed:
+                self._closed = True
+                with self._cond:
+                    self._stopping = True
+                    if self._dropped:
+                        self._items.append(self._make_drop_record(self._dropped))
+                        self._record_count += 1
+                        self._dropped = 0
+                    self._cond.notify_all()
+        finally:
+            self.release()
+        try:
+            if (
+                thread is not None
+                and thread is not threading.current_thread()
+                and thread.is_alive()
+            ):
+                thread.join()
+        finally:
+            if thread is None or not thread.is_alive():
+                self._file_handler.close()
+            super().close()
+
+
 def configure_logging_module(path: str, level: int = logging.INFO) -> logging.Logger:
     """Configure the Python ``logging`` module with coloured console and plain file handlers.
 
@@ -665,18 +868,22 @@ def configure_logging_module(path: str, level: int = logging.INFO) -> logging.Lo
         ColorFormatter("%(name)s:%(lineno)d [%(levelname_colored)s] %(message)s")
     )
 
-    # File handler without colors
-    file_handler = logging.FileHandler(path, mode="a", encoding="utf-8")
-    file_handler.setFormatter(logging.Formatter("%(name)s:%(lineno)d [%(levelname)s] %(message)s"))
-
-    # Force override like basicConfig(..., force=True)
+    # Force override like basicConfig(..., force=True): close previous handlers
+    # before opening/spawning the new file writer so an error never leaks a thread or FD.
     root = logging.getLogger()
     root.setLevel(level)
     for handler in root.handlers[:]:
         root.removeHandler(handler)
         handler.close()
+
+    # Offload file writes to a background daemon thread so shared-FS/NFS stalls
+    # never freeze the caller or asyncio event-loop thread.
+    file_handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(name)s:%(lineno)d [%(levelname)s] %(message)s"))
+    async_file_handler = _AsyncFileHandler(file_handler)
+
     root.addHandler(console_handler)
-    root.addHandler(file_handler)
+    root.addHandler(async_file_handler)
     root.info("Command line invocation: %s", _get_command_line_invocation())
 
     return root

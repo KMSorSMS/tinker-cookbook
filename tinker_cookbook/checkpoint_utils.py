@@ -428,6 +428,18 @@ def get_last_checkpoint(log_dir: str, required_key: str = "state_path") -> Check
         return None
 
 
+def _append_checkpoint_record(
+    store: "TrainingRunStore | None",
+    log_path: str,
+    record_dict: dict[str, Any],
+) -> None:
+    if store is not None:
+        store.write_checkpoint(record_dict)
+    else:
+        with open(Path(log_path) / CHECKPOINTS_BASE_NAME, "a") as f:
+            f.write(json.dumps(record_dict) + "\n")
+
+
 @trace.scope
 async def save_checkpoint_async(
     training_client: tinker.TrainingClient,
@@ -467,11 +479,7 @@ async def save_checkpoint_async(
     logger.info(f"Saved checkpoints: {paths}")
 
     record = CheckpointRecord.from_dict({"name": name, **loop_state, **paths})
-    if store is not None:
-        store.write_checkpoint(record.to_dict())
-    else:
-        with open(Path(log_path) / "checkpoints.jsonl", "a") as f:
-            f.write(json.dumps(record.to_dict()) + "\n")
+    await asyncio.to_thread(_append_checkpoint_record, store, log_path, record.to_dict())
 
     return paths
 
@@ -864,11 +872,9 @@ class CheckpointManager:
         record = CheckpointRecord.from_dict(
             {"name": name, **loop_state, "rolling": True, "state_path": new_state_path}
         )
-        if self._store is not None:
-            self._store.write_checkpoint(record.to_dict())
-        else:
-            with open(Path(self._log_path) / "checkpoints.jsonl", "a") as f:
-                f.write(json.dumps(record.to_dict()) + "\n")
+        await asyncio.to_thread(
+            _append_checkpoint_record, self._store, self._log_path, record.to_dict()
+        )
         logger.info("Saved checkpoints: %s", {"state_path": new_state_path})
 
         # Delete the previous rolling checkpoint now that the new one is saved.

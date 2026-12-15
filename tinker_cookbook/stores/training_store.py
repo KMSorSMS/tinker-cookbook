@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -63,6 +64,16 @@ class TrainingRunStore:
         self._timing: IncrementalReader | None = None
         self._config: Any = _UNSET
         self._rollout_cache: dict[str, list[dict[str, Any]]] = {}
+        self._cache_lock = threading.Lock()
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_cache_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._cache_lock = threading.Lock()
 
     def url(self, path: str = "") -> str:
         """Return a human-readable URI for a path within this run.
@@ -170,11 +181,14 @@ class TrainingRunStore:
         """
         filename = self._rollout_filename(base_name)
         cache_key = f"{iteration}/{filename}"
-        if cache_key in self._rollout_cache:
-            return self._rollout_cache[cache_key]
+        with self._cache_lock:
+            cached = self._rollout_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         records = self._read_jsonl(self._iter_dir(iteration), filename)
-        self._rollout_cache[cache_key] = records
+        with self._cache_lock:
+            self._rollout_cache[cache_key] = records
         return records
 
     def read_single_rollout(
@@ -311,7 +325,8 @@ class TrainingRunStore:
 
         # Invalidate read cache
         cache_key = f"{iteration}/{filename}"
-        self._rollout_cache.pop(cache_key, None)
+        with self._cache_lock:
+            self._rollout_cache.pop(cache_key, None)
 
     def write_logtree(self, iteration: int, data: dict[str, Any], base_name: str = "train") -> None:
         """Write a logtree JSON file for an iteration (overwrites)."""

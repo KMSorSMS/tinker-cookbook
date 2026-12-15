@@ -132,38 +132,48 @@ def append_step_annotations(
     chunk_num, chunk_file = _active_chunk(stream_dir)
     index_path.parent.mkdir(parents=True, exist_ok=True)
 
-    written = 0
-    with chunk_file.open("ab") as data_f, index_path.open("ab") as idx_f:
-        for trace_id, advantage in entries:
-            if not trace_id or trace_id in existing:
-                continue
-            info: dict[str, Any] = {
-                "effective": True,
-                "ship": {"step": int(step), "time": float(ts)},
-                "advantage": float(advantage),
-            }
-            record = {
-                "version": UPDATE_VERSION,
-                "trace_id": trace_id,
-                "info": info,
-                "branches": [],
-            }
-            data_line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
-            offset = data_f.tell()
-            data_f.write(data_line)
-            data_f.flush()
+    pending: list[tuple[str, dict[str, Any], bytes]] = []
+    for trace_id, advantage in entries:
+        if not trace_id or trace_id in existing:
+            continue
+        info: dict[str, Any] = {
+            "effective": True,
+            "ship": {"step": int(step), "time": float(ts)},
+            "advantage": float(advantage),
+        }
+        record = {
+            "version": UPDATE_VERSION,
+            "trace_id": trace_id,
+            "info": info,
+            "branches": [],
+        }
+        data_line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+        pending.append((trace_id, info, data_line))
+        existing.add(trace_id)
+    if not pending:
+        return 0
 
+    with chunk_file.open("ab") as data_f, index_path.open("ab") as idx_f:
+        offset = data_f.tell()
+        data_buf = bytearray()
+        idx_buf = bytearray()
+        for trace_id, info, data_line in pending:
+            data_buf.extend(data_line)
             idx_row = {
                 "trace_id": trace_id,
                 "chunk": chunk_num,
                 "offset": offset,
                 "info": info,
             }
-            idx_f.write((json.dumps(idx_row, separators=(",", ":")) + "\n").encode("utf-8"))
-            existing.add(trace_id)
-            written += 1
+            idx_buf.extend((json.dumps(idx_row, separators=(",", ":")) + "\n").encode("utf-8"))
+            offset += len(data_line)
+        # Flush the full data payload before writing index offsets so concurrent
+        # dashboard readers never observe an index entry pointing past EOF.
+        data_f.write(data_buf)
+        data_f.flush()
+        idx_f.write(idx_buf)
         idx_f.flush()
-    return written
+    return len(pending)
 
 
 def _group_advantages(

@@ -595,7 +595,7 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                 for group_idx, builder in enumerate(self.env_group_builders_P)
             ]
         )
-        return self._collect_eval_metrics(results, rollout_summary_export, store=store)
+        return await asyncio.to_thread(self._collect_eval_metrics, results, rollout_summary_export, store=store)
 
     async def __call__(
         self,
@@ -655,7 +655,7 @@ class RLTestSetEvaluator(SamplingClientEvaluator):
                 for i, builder in enumerate(self.env_group_builders_P)
             ]
         )
-        return self._collect_eval_metrics(results, rollout_summary_export, store=store)
+        return await asyncio.to_thread(self._collect_eval_metrics, results, rollout_summary_export, store=store)
 
     def _collect_eval_metrics(
         self,

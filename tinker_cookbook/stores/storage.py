@@ -35,6 +35,7 @@ import asyncio
 import contextlib
 import logging
 import posixpath
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -388,6 +389,7 @@ class FsspecStorage:
         # Local staging for append-only files
         self._stage_dir = Path(tempfile.mkdtemp(prefix="fsspec_stage_"))
         self._staged: set[str] = set()
+        self._lock = threading.RLock()
 
     def _full(self, path: str) -> str:
         if not path:
@@ -408,20 +410,22 @@ class FsspecStorage:
 
     def read(self, path: str) -> bytes:
         """See :meth:`Storage.read`. Reads from local stage if available."""
-        if path in self._staged:
-            return self._stage_path(path).read_bytes()
+        with self._lock:
+            if path in self._staged:
+                return self._stage_path(path).read_bytes()
         return self._fs.cat_file(self._full(path))
 
     def write(self, path: str, data: bytes) -> None:
         """See :meth:`Storage.write`. Writes directly to cloud."""
         full = self._full(path)
-        self._fs.mkdirs(posixpath.dirname(full), exist_ok=True)
-        self._fs.pipe_file(full, data)
-        # Cloud is now authoritative — remove from staging to avoid
-        # redundant re-upload on flush and stale reads
-        if path in self._staged:
-            self._stage_path(path).unlink(missing_ok=True)
-            self._staged.discard(path)
+        with self._lock:
+            self._fs.mkdirs(posixpath.dirname(full), exist_ok=True)
+            self._fs.pipe_file(full, data)
+            # Cloud is now authoritative — remove from staging to avoid
+            # redundant re-upload on flush and stale reads
+            if path in self._staged:
+                self._stage_path(path).unlink(missing_ok=True)
+                self._staged.discard(path)
 
     def append(self, path: str, data: bytes) -> None:
         """See :meth:`Storage.append`.
@@ -431,33 +435,36 @@ class FsspecStorage:
         all subsequent appends are local. Call :meth:`flush` to upload
         staged data to cloud.
         """
-        if path not in self._staged:
-            # First append: pull existing content from cloud
-            sp = self._stage_path(path)
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                existing = self._fs.cat_file(self._full(path))
-                sp.write_bytes(existing)
-            except FileNotFoundError:
-                pass  # File doesn't exist yet — will be created by append
-            self._staged.add(path)
-        with open(self._stage_path(path), "ab") as f:
-            f.write(data)
+        with self._lock:
+            if path not in self._staged:
+                # First append: pull existing content from cloud
+                sp = self._stage_path(path)
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    existing = self._fs.cat_file(self._full(path))
+                    sp.write_bytes(existing)
+                except FileNotFoundError:
+                    pass  # File doesn't exist yet — will be created by append
+                self._staged.add(path)
+            with open(self._stage_path(path), "ab") as f:
+                f.write(data)
 
     def exists(self, path: str) -> bool:
         """See :meth:`Storage.exists`."""
-        if path in self._staged:
-            return self._stage_path(path).exists()
+        with self._lock:
+            if path in self._staged:
+                return self._stage_path(path).exists()
         return self._fs.exists(self._full(path))
 
     def stat(self, path: str) -> StorageStat | None:
         """See :meth:`Storage.stat`."""
-        if path in self._staged:
-            sp = self._stage_path(path)
-            if not sp.exists():
-                return None
-            st = sp.stat()
-            return StorageStat(size=st.st_size, mtime=st.st_mtime)
+        with self._lock:
+            if path in self._staged:
+                sp = self._stage_path(path)
+                if not sp.exists():
+                    return None
+                st = sp.stat()
+                return StorageStat(size=st.st_size, mtime=st.st_mtime)
         try:
             info = self._fs.info(self._full(path))
             return StorageStat(
@@ -469,10 +476,11 @@ class FsspecStorage:
 
     def read_range(self, path: str, offset: int, length: int | None = None) -> bytes:
         """See :meth:`Storage.read_range`."""
-        if path in self._staged:
-            with open(self._stage_path(path), "rb") as f:
-                f.seek(offset)
-                return f.read(length) if length is not None else f.read()
+        with self._lock:
+            if path in self._staged:
+                with open(self._stage_path(path), "rb") as f:
+                    f.seek(offset)
+                    return f.read(length) if length is not None else f.read()
         full = self._full(path)
         if length is not None:
             return self._fs.read_block(full, offset, length)
@@ -490,20 +498,22 @@ class FsspecStorage:
         cloud_names = {
             e.split("/")[-1] for e in entries if e != full and e.rstrip("/") != full.rstrip("/")
         }
-        # Merge with staged files at this prefix level
-        stage_prefix = self._stage_dir / prefix if prefix else self._stage_dir
-        if stage_prefix.is_dir():
-            cloud_names.update(child.name for child in stage_prefix.iterdir())
+        with self._lock:
+            # Merge with staged files at this prefix level
+            stage_prefix = self._stage_dir / prefix if prefix else self._stage_dir
+            if stage_prefix.is_dir():
+                cloud_names.update(child.name for child in stage_prefix.iterdir())
         return sorted(cloud_names)
 
     def remove(self, path: str) -> None:
         """See :meth:`Storage.remove`."""
-        with contextlib.suppress(FileNotFoundError):
-            self._fs.rm_file(self._full(path))
-        # Also remove from stage
-        if path in self._staged:
-            self._stage_path(path).unlink(missing_ok=True)
-            self._staged.discard(path)
+        with self._lock:
+            with contextlib.suppress(FileNotFoundError):
+                self._fs.rm_file(self._full(path))
+            # Also remove from stage
+            if path in self._staged:
+                self._stage_path(path).unlink(missing_ok=True)
+                self._staged.discard(path)
 
     def remove_dir(self, path: str) -> None:
         """See :meth:`Storage.remove_dir`."""
@@ -518,23 +528,25 @@ class FsspecStorage:
         upload so that subsequent appends pull fresh data from cloud,
         avoiding re-uploading the entire file on every flush cycle.
         """
-        for path in list(self._staged):
-            sp = self._stage_path(path)
-            if sp.exists():
-                data = sp.read_bytes()
-                full = self._full(path)
-                self._fs.mkdirs(posixpath.dirname(full), exist_ok=True)
-                self._fs.pipe_file(full, data)
-                sp.unlink()
-                self._staged.discard(path)
+        with self._lock:
+            for path in list(self._staged):
+                sp = self._stage_path(path)
+                if sp.exists():
+                    data = sp.read_bytes()
+                    full = self._full(path)
+                    self._fs.mkdirs(posixpath.dirname(full), exist_ok=True)
+                    self._fs.pipe_file(full, data)
+                    sp.unlink()
+                    self._staged.discard(path)
 
     def close(self) -> None:
         """Flush staged data and clean up the local staging directory."""
-        self.flush()
         import shutil
 
-        shutil.rmtree(self._stage_dir, ignore_errors=True)
-        self._staged.clear()
+        with self._lock:
+            self.flush()
+            shutil.rmtree(self._stage_dir, ignore_errors=True)
+            self._staged.clear()
 
     def __enter__(self) -> FsspecStorage:
         return self
@@ -612,6 +624,7 @@ class FsspecStorage:
         self._fs = fsspec.filesystem(self._protocol, **self._fs_kwargs)
         self._stage_dir = Path(tempfile.mkdtemp(prefix="fsspec_stage_"))
         self._staged = set()
+        self._lock = threading.RLock()
 
 
 def storage_from_uri(uri: str, **kwargs: Any) -> Storage:

@@ -1,5 +1,6 @@
 """Tests for the Tinker-backed /inference/v1/generate endpoint (no API calls)."""
 
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -486,3 +487,16 @@ async def test_tinker_generate_maps_async_user_request_failed_context_overflow_t
         assert status == 400
         assert body["error"]["code"] == "context_length_exceeded"
         assert body["error"]["type"] == "invalid_request_error"
+
+@pytest.mark.asyncio
+async def test_generate_server_disables_aiohttp_access_log(caplog: pytest.LogCaptureFixture) -> None:
+    import aiohttp
+    from tinker_cookbook.recipes.verifiers_rl.tinker_generate import TinkerGenerateServer
+
+    caplog.set_level(logging.INFO, logger="aiohttp.access")
+    async with TinkerGenerateServer(model_name="test-model") as server:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{server.base_url}/models") as resp:
+                assert resp.status == 200
+    assert not [r for r in caplog.records if r.name == "aiohttp.access"]
+
